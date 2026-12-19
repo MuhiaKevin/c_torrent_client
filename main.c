@@ -1,101 +1,60 @@
+// ---------------------------------------------------------------------------
+// BitTorrent client (Linux)
+//
+// Build:  gcc -O2 -Wall -Wextra -pthread -o torrent bittorrent.c -lcrypto
+// Usage:  ./torrent <file.torrent> [output_dir]      (output_dir defaults to /tmp)
+// ---------------------------------------------------------------------------
 #define _POSIX_C_SOURCE 200809L
-#include <unistd.h>
+
+#include <arpa/inet.h>
 #include <assert.h>
-
-#include <openssl/sha.h>
-
-#ifdef _WIN32 // “If we are compiling on Windows… then use these header files
-// Everything inside this block is Windows-specific.
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#include <stdio.h>
-#include <stdint.h>
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#pragma comment(lib, "ws2_32.lib") // This tells MSVC (Windows compiler): “Link against the Winsock library automatically.
-
-typedef SOCKET socket_t;
-#define INVALID_SOCKET_VALUE INVALID_SOCKET
-#define close_socket closesocket
-#include "arena.h"
-#else
-// If not Windows, this part is used.
+#include <ctype.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <openssl/evp.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <unistd.h>
-#include <stdint.h>
-#include <stdbool.h>
-#include "arena.h"
-#include <sys/socket.h>
-#include <netinet/in.h>
-#include <arpa/inet.h>
-#include <netdb.h>
-#include <ctype.h>
-#include <sys/select.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <time.h>
-#include <errno.h>
+#include <unistd.h>
 
-
-typedef int socket_t;
-#define INVALID_SOCKET_VALUE -1
-#define close_socket close
-
-#endif
+#include "arena.h"
 
 typedef uint8_t  u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
-typedef size_t usize ;
+typedef size_t   usize;
 
 typedef int8_t   i8;
 typedef int16_t  i16;
 typedef int32_t  i32;
 typedef int64_t  i64;
-#ifdef _WIN32
-    typedef long long isize;
-#else
-    typedef ssize_t isize;
-#endif
+typedef ssize_t  isize;
+
+typedef int socket_t;
+#define INVALID_SOCKET_VALUE (-1)
+#define close_socket close
 
 #define TRUE  1
 #define FALSE 0
 
-#define PORT 8080
-#define BUFFER_SIZE 500
-
-#ifdef _WIN32
-    #include <winsock2.h>
-    #include <ws2tcpip.h>
-    #include <winerror.h>
-    #pragma comment(lib, "ws2_32.lib")
-    
-    typedef SOCKET socket_t;
-    #define INVALID_SOCKET_VALUE INVALID_SOCKET
-    #define close_socket closesocket
-#else
-    #include <sys/socket.h>
-    #include <netinet/in.h>
-    #include <arpa/inet.h>
-    #include <netdb.h>
-    
-    #define INVALID_SOCKET_VALUE -1
-    #define close_socket close
-#endif
-
-
 // Macros for defining size
 #define KB(x) ((size_t)(x) * 1024ULL)
 #define MB(x) (KB(x) * 1024ULL)
-#define GB(x) (MB(x) * 1024ULL) 
+#define GB(x) (MB(x) * 1024ULL)
 
 // Protocol constants
 #define PROTOCOL_ID 0x41727101980LL  // Magic constant for UDP trackers
@@ -104,31 +63,31 @@ typedef int64_t  i64;
 #define ACTION_SCRAPE   2
 #define ACTION_ERROR    3
 
-
-
 // Peer protocol constants
 #define HANDSHAKE_LENGTH 68
 #define BLOCK_SIZE 16384  // 16 KB blocks
 #define REQUEST_TIMEOUT 30
 
+// Tuning
+#define NUM_WORKERS       4     // max concurrent peer connections
+#define MAX_BCODE_DEPTH   64    // nesting limit for the bencode parser
+#define PEER_IO_TIMEOUT   15    // seconds, SO_RCVTIMEO / SO_SNDTIMEO
+#define PEER_CONNECT_TIMEOUT 5  // seconds
+#define UNCHOKE_TIMEOUT   60    // seconds to wait for an unchoke
 
 typedef struct BcodeNode BcodeNode;
 
-
 typedef struct {
     char path[1024]; // full path: output_dir/name/subdir/file.bin
-    u64 offset; // byte offset of this file's start in the global stream 
+    u64 offset;      // byte offset of this file's start in the global stream
     u64 length;
     int fd;
 } FileEntry;
-
 
 typedef struct {
     FileEntry *files;
     usize count;
 } FileMap;
-
-
 
 // Connect request/response
 typedef struct {
@@ -173,14 +132,11 @@ typedef struct {
     u16 port;
 } __attribute__((packed)) Peer;
 
-
 typedef struct {
-	const char *file_name;
-	u8 *data;
-	size_t len;
+    const char *file_name;
+    u8 *data;
+    size_t len;
 } Buffer;
-
-// Add these to your main file after the existing typedefs
 
 typedef enum {
     BCODE_INT,
@@ -189,25 +145,13 @@ typedef enum {
     BCODE_DICT
 } BcodeType;
 
-
-
-const char* bcode_type_to_string(BcodeType type) {
+const char *bcode_type_to_string(BcodeType type) {
     switch (type) {
-        case BCODE_INT:
-            return "INT";
-
-        case BCODE_STRING:
-            return "STRING";
-
-        case BCODE_LIST:
-            return "LIST";
-
-        case BCODE_DICT:
-            return "DICT";
-
-
-        default:
-            return "UNKNOWN";
+        case BCODE_INT:    return "INT";
+        case BCODE_STRING: return "STRING";
+        case BCODE_LIST:   return "LIST";
+        case BCODE_DICT:   return "DICT";
+        default:           return "UNKNOWN";
     }
 }
 
@@ -215,38 +159,47 @@ const char* bcode_type_to_string(BcodeType type) {
 // HELPER FUNCTIONS
 // *****************
 
-void peer_ip_to_str(Peer *peer, char ip_str[20]) {
+// Random bytes from the kernel; falls back to rand() only if /dev/urandom fails.
+static void random_bytes(void *out, size_t n) {
+    FILE *f = fopen("/dev/urandom", "rb");
+    if (f) {
+        size_t got = fread(out, 1, n, f);
+        fclose(f);
+        if (got == n) return;
+    }
+    u8 *o = out;
+    for (size_t i = 0; i < n; i++) o[i] = (u8)rand();
+}
+
+// SHA-1 through the EVP interface (SHA1() is deprecated in OpenSSL 3).
+static void sha1_digest(const u8 *data, size_t len, u8 out[20]) {
+    unsigned int outlen = 0;
+    if (!EVP_Digest(data, len, out, &outlen, EVP_sha1(), NULL))
+        memset(out, 0, 20);
+}
+
+void peer_ip_to_str(const Peer *peer, char ip_str[16]) {
     u32 ip = ntohl(peer->ip);
 
-    sprintf(ip_str, "%u.%u.%u.%u",
-            (ip >> 24) & 0xFF,
-            (ip >> 16) & 0xFF,
-            (ip >> 8) & 0xFF,
-            ip & 0xFF);
+    snprintf(ip_str, 16, "%u.%u.%u.%u",
+             (ip >> 24) & 0xFF,
+             (ip >> 16) & 0xFF,
+             (ip >> 8) & 0xFF,
+             ip & 0xFF);
 }
 
 void print_peers(Peer *peers, size_t peer_count) {
     printf("\nReceived %zu peers:\n", peer_count);
-    for (size_t i = 0; i < peer_count; i++) {  // Print first 10
-        u32 ip = ntohl(peers[i].ip);
-        u16 port = ntohs(peers[i].port);
-        printf("  %u.%u.%u.%u:%u\n",
-               (ip >> 24) & 0xFF,
-               (ip >> 16) & 0xFF,
-               (ip >> 8) & 0xFF,
-               ip & 0xFF,
-               port);
+    for (size_t i = 0; i < peer_count; i++) {
+        char ip[16];
+        peer_ip_to_str(&peers[i], ip);
+        printf("  %s:%u\n", ip, ntohs(peers[i].port));
     }
 }
 
 void print_bcode_type(BcodeType type) {
     printf("%s\n", bcode_type_to_string(type));
 }
-
-// *****************
-// HELPER FUNCTIONS
-// *****************
-
 
 struct BcodeNode {
     BcodeType type;
@@ -271,11 +224,9 @@ struct BcodeNode {
     };
 };
 
-
 typedef struct {
     u8 data[20];
 } piece_hash;
-
 
 // different states of a piece
 typedef enum {
@@ -284,7 +235,6 @@ typedef enum {
     PIECE_DOWNLOADED,
     PIECE_VERIFIED,
 } PieceState;
-
 
 // track information on a piece
 typedef struct {
@@ -297,18 +247,19 @@ typedef struct {
     Piece     *pieces;
     usize      num_pieces;
     u32        piece_length;
-    u64        total_size;      // ← add this
+    u64        total_size;
 
     piece_hash *piece_hashes;
 
     char       output_path[1024];
     bool       is_multi_file;
+    bool       had_existing_data;   // output file(s) existed before we opened them
 
-    // Single-file
+    // Single-file (-1 when multi-file)
     int        output_fd;
 
     // Multi-file
-    FileMap    file_map;        // ← add this
+    FileMap    file_map;
 
     BcodeNode *files_list;
 
@@ -316,8 +267,8 @@ typedef struct {
     pthread_cond_t  piece_done;
     atomic_int      stop_flag;
     atomic_int      active_downloads;
+    atomic_size_t   next_peer;      // next unclaimed index into the peer list
 } DownloadState;
-
 
 typedef struct {
     socket_t sock;
@@ -342,9 +293,8 @@ typedef struct {
     size_t pos;
     size_t len;
     Arena *arena;
+    int depth;
 } Parser;
-
-
 
 // Torrent struct
 typedef struct {
@@ -352,182 +302,205 @@ typedef struct {
     u8 info_hash[20];
     u8 *name;
     piece_hash *pieceHashes;
-    usize  piece_length ;
-    usize length;
-    BcodeNode  *announce_list;
+    usize piece_length;
+    usize length;               // total payload size in bytes
+    BcodeNode *announce_list;
     u32 num_pieces;
-}  TorrentFile;
+} TorrentFile;
 
 // Forward declaration
-BcodeNode* parse_value(Parser *p);
-
+BcodeNode *parse_value(Parser *p);
 
 // Parse integer: i<number>e
-BcodeNode* parse_int(Parser *p) {
+BcodeNode *parse_int(Parser *p) {
     p->pos++; // skip 'i'
-    
+
+    if (p->pos >= p->len) {
+        fprintf(stderr, "Integer not terminated\n");
+        return NULL;
+    }
+
     i64 val = 0;
     int negative = 0;
-    
+    int digits = 0;
+
     if (p->data[p->pos] == '-') {
         negative = 1;
         p->pos++;
     }
-    
+
     while (p->pos < p->len && p->data[p->pos] != 'e') {
-        if (!isdigit(p->data[p->pos])) {
+        u8 c = p->data[p->pos];
+        if (!isdigit(c)) {
             fprintf(stderr, "Invalid integer\n");
             return NULL;
         }
-        val = val * 10 + (p->data[p->pos] - '0');
+        int d = c - '0';
+        if (val > (INT64_MAX - d) / 10) {
+            fprintf(stderr, "Integer overflow\n");
+            return NULL;
+        }
+        val = val * 10 + d;
+        digits++;
         p->pos++;
     }
-    
+
+    if (digits == 0) {
+        fprintf(stderr, "Empty integer\n");
+        return NULL;
+    }
+
     if (p->pos >= p->len || p->data[p->pos] != 'e') {
         fprintf(stderr, "Integer not terminated\n");
         return NULL;
     }
-    
+
     p->pos++; // skip 'e'
-    
+
     BcodeNode *node = arena_alloc(p->arena, sizeof(BcodeNode));
+    if (!node) return NULL;
     node->type = BCODE_INT;
     node->int_val = negative ? -val : val;
     return node;
 }
 
 // Parse string: <length>:<data>
-BcodeNode* parse_string(Parser *p) {
+BcodeNode *parse_string(Parser *p) {
     size_t len = 0;
-    
+
     while (p->pos < p->len && isdigit(p->data[p->pos])) {
-        len = len * 10 + (p->data[p->pos] - '0');
+        size_t d = (size_t)(p->data[p->pos] - '0');
+        if (len > (SIZE_MAX - d) / 10) {
+            fprintf(stderr, "String length overflow\n");
+            return NULL;
+        }
+        len = len * 10 + d;
         p->pos++;
     }
-    
+
     if (p->pos >= p->len || p->data[p->pos] != ':') {
         fprintf(stderr, "Invalid string format\n");
         return NULL;
     }
-    
+
     p->pos++; // skip ':'
-    
-    if (p->pos + len > p->len) {
+
+    // pos <= len here, so this subtraction cannot wrap
+    if (len > p->len - p->pos) {
         fprintf(stderr, "String length exceeds buffer\n");
         return NULL;
     }
-    
+
     BcodeNode *node = arena_alloc(p->arena, sizeof(BcodeNode));
+    if (!node) return NULL;
     node->type = BCODE_STRING;
     node->string_val.len = len;
     node->string_val.data = arena_alloc(p->arena, len + 1);
+    if (!node->string_val.data) return NULL;
     memcpy(node->string_val.data, p->data + p->pos, len);
     node->string_val.data[len] = '\0';
-    
+
     p->pos += len;
     return node;
 }
 
 // Parse list: l<items>e
-BcodeNode* parse_list(Parser *p) {
+BcodeNode *parse_list(Parser *p) {
     p->pos++; // skip 'l'
-    
+
     BcodeNode *node = arena_alloc(p->arena, sizeof(BcodeNode));
+    if (!node) return NULL;
     node->type = BCODE_LIST;
     node->list_val.count = 0;
-    node->list_val.items = NULL;
-    
-    // Count items first
+
     size_t capacity = 4;
-    node->list_val.items = arena_alloc(p->arena, capacity * sizeof(BcodeNode*));
-    
+    node->list_val.items = arena_alloc(p->arena, capacity * sizeof(BcodeNode *));
+    if (!node->list_val.items) return NULL;
+
     while (p->pos < p->len && p->data[p->pos] != 'e') {
         if (node->list_val.count >= capacity) {
             capacity *= 2;
-            BcodeNode **new_items = arena_alloc(p->arena, capacity * sizeof(BcodeNode*));
-            memcpy(new_items, node->list_val.items, node->list_val.count * sizeof(BcodeNode*));
+            BcodeNode **new_items = arena_alloc(p->arena, capacity * sizeof(BcodeNode *));
+            if (!new_items) return NULL;
+            memcpy(new_items, node->list_val.items, node->list_val.count * sizeof(BcodeNode *));
             node->list_val.items = new_items;
         }
-        
+
         BcodeNode *item = parse_value(p);
         if (!item) return NULL;
-        
+
         node->list_val.items[node->list_val.count++] = item;
     }
-    
+
     if (p->pos >= p->len || p->data[p->pos] != 'e') {
         fprintf(stderr, "List not terminated\n");
         return NULL;
     }
-    
+
     p->pos++; // skip 'e'
     return node;
 }
 
 // Parse dictionary: d<key><value>...e
-BcodeNode* parse_dict(Parser *p) {
+BcodeNode *parse_dict(Parser *p) {
     p->pos++; // skip 'd'
-    
-    // Allocate a dictionary node
+
     BcodeNode *node = arena_alloc(p->arena, sizeof(BcodeNode));
+    if (!node) return NULL;
     node->type = BCODE_DICT;
     node->dict_val.count = 0;
-    
-    // Allocate initial storage 
-    // This creates two arrays
-    // keys[4]
-    // values[4]
-    
-    size_t capacity = 4;
-    node->dict_val.keys = arena_alloc(p->arena, capacity * sizeof(BcodeNode*));
-    node->dict_val.values = arena_alloc(p->arena, capacity * sizeof(BcodeNode*));
-    
-    // Main Loop — Parse Until 'e' 
-    // As long as we haven’t reached the terminating e, we keep parsing key-value pairs. 
-    while (p->pos < p->len && p->data[p->pos] != 'e') {
 
-        // If dictionary has more than 4 entries:
+    size_t capacity = 4;
+    node->dict_val.keys   = arena_alloc(p->arena, capacity * sizeof(BcodeNode *));
+    node->dict_val.values = arena_alloc(p->arena, capacity * sizeof(BcodeNode *));
+    if (!node->dict_val.keys || !node->dict_val.values) return NULL;
+
+    while (p->pos < p->len && p->data[p->pos] != 'e') {
         if (node->dict_val.count >= capacity) {
             capacity *= 2;
-            BcodeNode **new_keys = arena_alloc(p->arena, capacity * sizeof(BcodeNode*));
-            BcodeNode **new_vals = arena_alloc(p->arena, capacity * sizeof(BcodeNode*));
-            memcpy(new_keys, node->dict_val.keys, node->dict_val.count * sizeof(BcodeNode*));
-            memcpy(new_vals, node->dict_val.values, node->dict_val.count * sizeof(BcodeNode*));
+            BcodeNode **new_keys = arena_alloc(p->arena, capacity * sizeof(BcodeNode *));
+            BcodeNode **new_vals = arena_alloc(p->arena, capacity * sizeof(BcodeNode *));
+            if (!new_keys || !new_vals) return NULL;
+            memcpy(new_keys, node->dict_val.keys,   node->dict_val.count * sizeof(BcodeNode *));
+            memcpy(new_vals, node->dict_val.values, node->dict_val.count * sizeof(BcodeNode *));
             node->dict_val.keys = new_keys;
             node->dict_val.values = new_vals;
         }
-        
+
         BcodeNode *key = parse_value(p);
         if (!key || key->type != BCODE_STRING) {
             fprintf(stderr, "Dictionary key must be string\n");
             return NULL;
         }
-        
+
         BcodeNode *value = parse_value(p);
         if (!value) return NULL;
-        
+
         node->dict_val.keys[node->dict_val.count] = key;
         node->dict_val.values[node->dict_val.count] = value;
         node->dict_val.count++;
     }
-    
+
     if (p->pos >= p->len || p->data[p->pos] != 'e') {
         fprintf(stderr, "Dictionary not terminated\n");
         return NULL;
     }
-    
+
     p->pos++; // skip 'e'
     return node;
 }
 
-
-
-// Record position in parse_value before dispatching:
-BcodeNode* parse_value(Parser *p) {
+// Record position in parse_value before dispatching
+BcodeNode *parse_value(Parser *p) {
     if (p->pos >= p->len) return NULL;
 
-    size_t start = p->pos;  // record start
+    if (p->depth >= MAX_BCODE_DEPTH) {
+        fprintf(stderr, "Bencode nesting too deep\n");
+        return NULL;
+    }
+    p->depth++;
 
+    size_t start = p->pos;
     u8 c = p->data[p->pos];
     BcodeNode *node = NULL;
 
@@ -535,6 +508,8 @@ BcodeNode* parse_value(Parser *p) {
     else if (c == 'l') node = parse_list(p);
     else if (c == 'd') node = parse_dict(p);
     else if (isdigit(c)) node = parse_string(p);
+
+    p->depth--;
 
     if (node) {
         node->start_offset = start;
@@ -545,13 +520,13 @@ BcodeNode* parse_value(Parser *p) {
 }
 
 // Helper: Find value in dictionary
-BcodeNode* dict_get(BcodeNode *dict, const char *key) {
+BcodeNode *dict_get(BcodeNode *dict, const char *key) {
     if (!dict || dict->type != BCODE_DICT) return NULL;
-    
+
     for (size_t i = 0; i < dict->dict_val.count; i++) {
         BcodeNode *k = dict->dict_val.keys[i];
-        if (k->type == BCODE_STRING && 
-            strcmp((char*)k->string_val.data, key) == 0) {
+        if (k->type == BCODE_STRING &&
+            strcmp((char *)k->string_val.data, key) == 0) {
             return dict->dict_val.values[i];
         }
     }
@@ -565,48 +540,38 @@ void print_single_hash(u8 *hash_ptr) {  // hash_ptr points to start of one 20-by
     printf("\n");
 }
 
-
-piece_hash * split_pieces(BcodeNode *root, Arena *arena, TorrentFile *torrent_file) {
-    piece_hash *pieces_buffer = {0};
-
+piece_hash *split_pieces(BcodeNode *root, Arena *arena, TorrentFile *torrent_file) {
     BcodeNode *info = dict_get(root, "info");
-    if (info && info->type == BCODE_DICT) {
+    if (!info || info->type != BCODE_DICT) return NULL;
 
-        BcodeNode *pieces = dict_get(info, "pieces");
-        if (pieces && pieces->type == BCODE_STRING) {
+    BcodeNode *pieces = dict_get(info, "pieces");
+    if (!pieces || pieces->type != BCODE_STRING) return NULL;
 
-            size_t hash_len = 20;
-            size_t num_hashes = pieces->string_val.len / hash_len;
+    const size_t hash_len = 20;
+    if (pieces->string_val.len == 0 || pieces->string_val.len % hash_len != 0) {
+        fprintf(stderr, "Invalid 'pieces' length\n");
+        return NULL;
+    }
+    size_t num_hashes = pieces->string_val.len / hash_len;
 
-            // create a array of piecces hash 
-            pieces_buffer = arena_alloc(arena, sizeof(piece_hash *) * num_hashes);
+    // FIX: each element is a piece_hash (20 bytes), NOT a pointer (8 bytes)
+    piece_hash *pieces_buffer = arena_alloc(arena, sizeof(piece_hash) * num_hashes);
+    if (!pieces_buffer) return NULL;
 
-            // copy each 20 byte piece hash to new array
-            for (size_t i = 0; i < num_hashes; i++) {
-                memcpy(pieces_buffer[i].data, pieces->string_val.data + i * hash_len, hash_len);
-            }
-
-            torrent_file->num_pieces = num_hashes;
-
-            /*for (size_t i = 0; i < num_hashes; i++) {*/
-            /*    print_single_hash(pieces_buffer[i].data);*/
-            /*}*/
-
-        }
+    for (size_t i = 0; i < num_hashes; i++) {
+        memcpy(pieces_buffer[i].data, pieces->string_val.data + i * hash_len, hash_len);
     }
 
+    torrent_file->num_pieces = (u32)num_hashes;
     return pieces_buffer;
 }
-
-
-// Usage: print_single_hash((uint8_t*)res.hashes[5]);  // 6th hash
 
 // Pretty print for debugging
 void print_bcode(BcodeNode *node, int indent) {
     if (!node) return;
-    
+
     for (int i = 0; i < indent; i++) printf("  ");
-    
+
     switch (node->type) {
         case BCODE_INT:
             printf("int: %lld\n", (long long)node->int_val);
@@ -639,81 +604,17 @@ void print_bcode(BcodeNode *node, int indent) {
     }
 }
 
-
-#ifdef _WIN32
-// Windows version using Win32 API
-Buffer read_entire_file(const char *path, Arena *arena) {
-    Buffer buf = {0};
-
-    HANDLE hFile = CreateFileA(
-        path,
-        GENERIC_READ,
-        FILE_SHARE_READ,
-        NULL,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
-        NULL
-    );
-
-    if (hFile == INVALID_HANDLE_VALUE) {
-        fprintf(stderr, "Failed to open file: %s (Error: %lu)\n", path, GetLastError());
-        return buf;
-    }
-
-    LARGE_INTEGER fileSize;
-    if (!GetFileSizeEx(hFile, &fileSize)) {
-        fprintf(stderr, "Failed to get file size (Error: %lu)\n", GetLastError());
-        CloseHandle(hFile);
-        return buf;
-    }
-
-    if (fileSize.QuadPart > SIZE_MAX) {
-        fprintf(stderr, "File too large\n");
-        CloseHandle(hFile);
-        return buf;
-    }
-
-    buf.len = (size_t)fileSize.QuadPart;
-    buf.file_name = path;
-    buf.data = arena_alloc(arena, buf.len);
-
-    DWORD totalRead = 0;
-    while (totalRead < buf.len) {
-        DWORD toRead = (DWORD)(buf.len - totalRead);
-        DWORD bytesRead;
-
-        if (!ReadFile(hFile, buf.data + totalRead, toRead, &bytesRead, NULL)) {
-            fprintf(stderr, "Read failed (Error: %lu)\n", GetLastError());
-            CloseHandle(hFile);
-            return (Buffer){0};
-        }
-
-        if (bytesRead == 0) {
-            fprintf(stderr, "Unexpected end of file\n");
-            CloseHandle(hFile);
-            return (Buffer){0};
-        }
-
-        totalRead += bytesRead;
-    }
-
-    CloseHandle(hFile);
-    return buf;
-}
-
-#else
-// Linux version (your original code)
 Buffer read_entire_file(const char *path, Arena *arena) {
     Buffer buf = {0};
 
     int fd = open(path, O_RDONLY);
-    if(fd < 0) {
+    if (fd < 0) {
         perror("open");
         return buf;
     }
 
     struct stat st;
-    if(fstat(fd, &st) < 0) {
+    if (fstat(fd, &st) < 0) {
         perror("fstat");
         close(fd);
         return buf;
@@ -728,12 +629,18 @@ Buffer read_entire_file(const char *path, Arena *arena) {
     buf.len = (size_t)st.st_size;
     buf.file_name = path;
     buf.data = arena_alloc(arena, buf.len);
+    if (!buf.data) {
+        fprintf(stderr, "Arena too small for torrent file\n");
+        close(fd);
+        return (Buffer){0};
+    }
 
     ssize_t total = 0;
-    while(total < (ssize_t)buf.len) {
+    while (total < (ssize_t)buf.len) {
         ssize_t n = read(fd, buf.data + total, buf.len - total);
 
-        if(n <= 0) {
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
             perror("read");
             close(fd);
             return (Buffer){0};
@@ -744,8 +651,6 @@ Buffer read_entire_file(const char *path, Arena *arena) {
     close(fd);
     return buf;
 }
-#endif
-
 
 void print_ascii(const u8 *data, size_t len) {
     for (size_t i = 0; i < len; i++) {
@@ -754,7 +659,6 @@ void print_ascii(const u8 *data, size_t len) {
     }
     putchar('\n');
 }
-
 
 void hexdump_ascii(const u8 *data, size_t len) {
     for (size_t i = 0; i < len; i += 16) {
@@ -779,36 +683,27 @@ void hexdump_ascii(const u8 *data, size_t len) {
     }
 }
 
-
 void calculate_info_hash(BcodeNode *info, const u8 *source_bytes, u8 hash[20]) {
     memset(hash, 0, 20);
     size_t len = info->end_offset - info->start_offset;
-    SHA1(source_bytes + info->start_offset, len, hash);
-
-    /*printf("info hash: ");*/
-    /*for(size_t i = 0; i < 20; i++) {*/
-    /*    printf("%02x", hash[i]);*/
-    /*}*/
-    /*printf("\n");*/
+    sha1_digest(source_bytes + info->start_offset, len, hash);
 }
 
-// Generate random peer ID
+// Generate a peer ID: "-GF0001-" + 12 random digits
 void generate_peer_id(u8 peer_id[20]) {
-    memcpy(peer_id, "-UT2026-", 8);  // Client ID: uTorrent 2026
-    for (int i = 8; i < 20; i++) {
-        peer_id[i] = '0' + (rand() % 10);
+    memcpy(peer_id, "-GF0001-", 8);
+    u8 rnd[12];
+    random_bytes(rnd, sizeof(rnd));
+    for (int i = 0; i < 12; i++) {
+        peer_id[8 + i] = (u8)('0' + (rnd[i] % 10));
     }
 }
 
-
-
-TorrentFile  buildTorrentFile(Buffer *torrent, BcodeNode *root, Arena *arena) {
+TorrentFile buildTorrentFile(Buffer *torrent, BcodeNode *root, Arena *arena) {
     TorrentFile torrentFile = {0};
 
-    // Extract some info
     BcodeNode *announce = dict_get(root, "announce");
     if (announce && announce->type == BCODE_STRING) {
-        /*printf("Tracker: %s\n", announce->string_val.data);*/
         torrentFile.announce = announce->string_val.data;
     }
 
@@ -817,70 +712,42 @@ TorrentFile  buildTorrentFile(Buffer *torrent, BcodeNode *root, Arena *arena) {
 
         calculate_info_hash(info, torrent->data, torrentFile.info_hash);
 
-
-        /*printf("info_hash: ");*/
-        /*print_single_hash((u8 *)&info_hash);*/
-
         BcodeNode *name = dict_get(info, "name");
         if (name && name->type == BCODE_STRING) {
-            /*printf("Name: %s\n", name->string_val.data);*/
             torrentFile.name = name->string_val.data;
         }
 
         BcodeNode *piece_length = dict_get(info, "piece length");
-        if (piece_length && piece_length->type == BCODE_INT) {
-            /*printf("Piece length: %lld\n", (long long)piece_length->int_val);*/
-            torrentFile.piece_length = piece_length->int_val;
+        if (piece_length && piece_length->type == BCODE_INT && piece_length->int_val > 0) {
+            torrentFile.piece_length = (usize)piece_length->int_val;
         }
-    }
 
-    // Extract announce-list (list of tracker tiers)
-    BcodeNode *announce_list = dict_get(root, "announce-list");
-    if (announce_list && announce_list->type == BCODE_LIST) {
-        /*printf("\nTracker tiers:\n");*/
-        for (size_t i = 0; i < announce_list->list_val.count; i++) {
-            BcodeNode *tier = announce_list->list_val.items[i];
-            if (tier->type == BCODE_LIST) {
-                /*printf("  Tier %zu:\n", i + 1);*/
-                for (size_t j = 0; j < tier->list_val.count; j++) {
-                    BcodeNode *tracker = tier->list_val.items[j];
-                    if (tracker->type == BCODE_STRING) {
-                        /*printf("    - %s\n", tracker->string_val.data);*/
-                    }
+        // Total payload size: single-file "length", or the sum over "files"
+        BcodeNode *len = dict_get(info, "length");
+        if (len && len->type == BCODE_INT && len->int_val >= 0) {
+            torrentFile.length = (usize)len->int_val;
+        } else {
+            BcodeNode *files = dict_get(info, "files");
+            if (files && files->type == BCODE_LIST) {
+                for (size_t i = 0; i < files->list_val.count; i++) {
+                    BcodeNode *l = dict_get(files->list_val.items[i], "length");
+                    if (l && l->type == BCODE_INT && l->int_val >= 0)
+                        torrentFile.length += (usize)l->int_val;
                 }
             }
         }
     }
 
+    BcodeNode *announce_list = dict_get(root, "announce-list");
+    if (announce_list && announce_list->type != BCODE_LIST) announce_list = NULL;
 
-    piece_hash *pieceHashes = split_pieces(root, arena, &torrentFile);
-    torrentFile.pieceHashes = pieceHashes;
+    torrentFile.pieceHashes = split_pieces(root, arena, &torrentFile);
     torrentFile.announce_list = announce_list;
 
-    return torrentFile ;
+    return torrentFile;
 }
 
-
-// Helper: Convert big-endian to host byte order for 64-bit
-u64 be64toh_custom(u64 val) {
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-    return ((val & 0xFF00000000000000ULL) >> 56) |
-    ((val & 0x00FF000000000000ULL) >> 40) |
-    ((val & 0x0000FF0000000000ULL) >> 24) |
-    ((val & 0x000000FF00000000ULL) >> 8)  |
-    ((val & 0x00000000FF000000ULL) << 8)  |
-    ((val & 0x0000000000FF0000ULL) << 24) |
-    ((val & 0x000000000000FF00ULL) << 40) |
-    ((val & 0x00000000000000FFULL) << 56);
-#else
-    return val;
-#endif
-}
-
-u64 htobe64_custom(u64 val) {
-    return be64toh_custom(val);
-}
-
+// 64-bit byte swap (host <-> network order)
 static inline u64 swap64(u64 x) {
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
     return __builtin_bswap64(x);
@@ -889,31 +756,11 @@ static inline u64 swap64(u64 x) {
 #endif
 }
 
-// Initialize networking (Windows needs this)
-int init_networking(void) {
-#ifdef _WIN32
-    WSADATA wsa;
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
-        fprintf(stderr, "WSAStartup failed\n");
-        return -1;
-    }
-#endif
-    return 0;
-}
-
-void cleanup_networking(void) {
-#ifdef _WIN32
-    WSACleanup();
-#endif
-}
-
 // Parse tracker URL
 typedef struct {
     char host[256];
     int port;
 } TrackerURL;
-
-
 
 int wait_for_response(socket_t sock, int timeout_seconds) {
     fd_set readfs;
@@ -932,8 +779,6 @@ int wait_for_response(socket_t sock, int timeout_seconds) {
     return 1;                 // ready
 }
 
-
-
 int parse_tracker_url(const char *url, TrackerURL *out) {
     // Expected format: udp://hostname:port/announce
     if (strncmp(url, "udp://", 6) != 0) {
@@ -941,34 +786,24 @@ int parse_tracker_url(const char *url, TrackerURL *out) {
         return -1;
     }
 
-
-    // url is a pointer to start of the string 
-    // add 6 + start of pointer to the string to get text past udp://
     const char *start = url + 6;
 
-    // get pointer address of the location of the colon character in the tracker url 
     const char *colon = strchr(start, ':');
     if (!colon) {
         fprintf(stderr, "Invalid tracker URL format\n");
         return -1;
     }
 
-    // length of the host name i.e strlen("opentor.net") == 11;
     size_t host_len = colon - start;
 
-    // make host_len is not longer than 256
-    if (host_len >= sizeof(out->host)) {
-        fprintf(stderr, "Hostname too long\n");
+    if (host_len == 0 || host_len >= sizeof(out->host)) {
+        fprintf(stderr, "Invalid hostname length\n");
         return -1;
     }
 
-    // copy that string to trakcer_url.host
     memcpy(out->host, start, host_len);
-
-    // add null terminator for the string 
     out->host[host_len] = '\0';
 
-    // convert port to interger and set to the struct
     out->port = atoi(colon + 1);
     if (out->port <= 0 || out->port > 65535) {
         fprintf(stderr, "Invalid port\n");
@@ -978,23 +813,20 @@ int parse_tracker_url(const char *url, TrackerURL *out) {
     return 0;
 }
 
-
-// Generate random transaction ID
+// Random transaction ID
 u32 random_transaction_id(void) {
-    return (u32)time(NULL) ^ (u32)getpid();
+    u32 v;
+    random_bytes(&v, sizeof(v));
+    return v;
 }
-
 
 // Step 1: Connect to tracker
 int tracker_connect(socket_t sock, struct sockaddr_in *tracker_addr, u64 *connection_id) {
     const int max_retries = 5;
-    int timeout = 5; 
-    socklen_t addr_len = sizeof(*tracker_addr);
+    int timeout = 5;
 
-    // unlike in TCP where it automatically handles connection retries, in UDP we have to do it on your own
-
-    for(int attempt = 0;  attempt < max_retries; attempt++) {
-        // preparet Connect message struct 
+    // unlike TCP, UDP has no built-in retry, so we do it ourselves
+    for (int attempt = 0; attempt < max_retries; attempt++) {
         ConnectRequest req = {0};
         req.protocol_id = swap64(PROTOCOL_ID);
         req.action = htonl(ACTION_CONNECT);
@@ -1002,36 +834,31 @@ int tracker_connect(socket_t sock, struct sockaddr_in *tracker_addr, u64 *connec
         req.transaction_id = htonl(tx_id);
 
         printf("Sending connect request...\n");
-        if (sendto(sock, (char*)&req, sizeof(req), 0, (struct sockaddr*)tracker_addr, sizeof(*tracker_addr)) < 0) {
+        if (sendto(sock, (char *)&req, sizeof(req), 0,
+                   (struct sockaddr *)tracker_addr, sizeof(*tracker_addr)) < 0) {
             perror("sendto failed");
             return -1;
         }
 
-        int wait = wait_for_response(sock, timeout);
-
-        // if wait == 1 then then the request was successful and we can begin to serialize the respnse
-        if(wait == 1) { 
+        if (wait_for_response(sock, timeout) == 1) {
             ConnectResponse resp = {0};
-            ssize_t n = recvfrom(sock, (char*)&resp, sizeof(resp), 0, (struct sockaddr*)tracker_addr, &addr_len);
+            socklen_t addr_len = sizeof(*tracker_addr);
+            ssize_t n = recvfrom(sock, (char *)&resp, sizeof(resp), 0,
+                                 (struct sockaddr *)tracker_addr, &addr_len);
 
-            // if packet received is less than than the Connect response size then not valid Connect Response
-            if (n < (ssize_t)sizeof(resp)) {
-                fprintf(stderr, "Invalid connect response size\n");
-                return -1;
-            }
-
-            // if greater then get connection ID
             if (n >= (ssize_t)sizeof(resp)) {
                 resp.action = ntohl(resp.action);
                 resp.transaction_id = ntohl(resp.transaction_id);
-                resp.connection_id = be64toh_custom(resp.connection_id);
+                resp.connection_id = swap64(resp.connection_id);
 
-                if(resp.action == ACTION_CONNECT && resp.transaction_id  == tx_id) {
-                    // get connection ID to be used for the next udp communication 
+                if (resp.action == ACTION_CONNECT && resp.transaction_id == tx_id) {
                     *connection_id = resp.connection_id;
                     printf("Connected! Connection ID: %llx\n", (unsigned long long)*connection_id);
                     return 0;
                 }
+            } else {
+                // FIX: a short/garbage packet now falls through to a retry instead of aborting
+                fprintf(stderr, "Invalid connect response size\n");
             }
         }
 
@@ -1044,51 +871,62 @@ int tracker_connect(socket_t sock, struct sockaddr_in *tracker_addr, u64 *connec
 }
 
 // Step 2: Announce to tracker
-int tracker_announce(socket_t sock, struct sockaddr_in *tracker_addr, u64 connection_id, const u8 info_hash[20], Peer **peers_out, size_t *peer_count_out, Arena *arena) {
+int tracker_announce(socket_t sock, struct sockaddr_in *tracker_addr, u64 connection_id,
+                     const u8 info_hash[20], const u8 peer_id[20], u64 left,
+                     Peer **peers_out, size_t *peer_count_out, Arena *arena) {
     const int max_retries = 5;
-    int timeout = 5; 
-    socklen_t addr_len = sizeof(*tracker_addr);
+    int timeout = 5;
 
-    for(int attempt = 0;  attempt < max_retries; attempt++) {
+    *peers_out = NULL;
+    *peer_count_out = 0;
+
+    for (int attempt = 0; attempt < max_retries; attempt++) {
         AnnounceRequest req = {0};
-        /*req.connection_id = htobe64_custom(connection_id);*/
         req.connection_id = swap64(connection_id);
         req.action = htonl(ACTION_ANNOUNCE);
 
         u32 tx_id = random_transaction_id();
         req.transaction_id = htonl(tx_id);
 
-
         memcpy(req.info_hash, info_hash, 20);
-
-        generate_peer_id(req.peer_id);
+        memcpy(req.peer_id, peer_id, 20);   // same ID we use with peers
 
         req.downloaded = 0;
-        /*req.left = htobe64_custom(0);  // Pretend we have everything for now*/
-        req.left = swap64(0);  // Pretend we have everything for now
+        req.left = swap64(left);            // FIX: real bytes remaining, not 0 (0 means "seeder")
         req.uploaded = 0;
-        req.event = htonl(2);  // 2 = started
+        req.event = htonl(2);               // 2 = started
         req.ip_address = 0;
-        req.key = htonl(rand());
-        req.num_want = htonl(50);  // Request 50 peers
-        req.port = htons(6881);    // Standard BitTorrent port
-
+        u32 key;
+        random_bytes(&key, sizeof(key));
+        req.key = key;                      // opaque random value, byte order irrelevant
+        req.num_want = htonl(50);
+        req.port = htons(6881);
 
         printf("Announce attempt %d (timeout=%d sec)\n", attempt + 1, timeout);
 
         printf("Sending announce request...\n");
-        if (sendto(sock, (char*)&req, sizeof(req), 0, (struct sockaddr*)tracker_addr, sizeof(*tracker_addr)) < 0) {
+        if (sendto(sock, (char *)&req, sizeof(req), 0,
+                   (struct sockaddr *)tracker_addr, sizeof(*tracker_addr)) < 0) {
             perror("sendto failed");
             return -1;
         }
 
-
-        int wait = wait_for_response(sock, timeout);
-
-        if(wait == 1) { 
-            // Receive response (header + peers)
+        if (wait_for_response(sock, timeout) == 1) {
             u8 buffer[2048];
-            ssize_t n = recvfrom(sock, (char*)buffer, sizeof(buffer), 0, (struct sockaddr*)tracker_addr, &addr_len);
+            socklen_t addr_len = sizeof(*tracker_addr);
+            ssize_t n = recvfrom(sock, (char *)buffer, sizeof(buffer), 0,
+                                 (struct sockaddr *)tracker_addr, &addr_len);
+
+            // Tracker error packet: action(4) tx(4) message
+            if (n >= 8) {
+                u32 act, tx;
+                memcpy(&act, buffer, 4);
+                memcpy(&tx, buffer + 4, 4);
+                if (ntohl(act) == ACTION_ERROR && ntohl(tx) == tx_id) {
+                    fprintf(stderr, "Tracker error: %.*s\n", (int)(n - 8), (char *)buffer + 8);
+                    return -1;
+                }
+            }
 
             if (n >= (ssize_t)sizeof(AnnounceResponse)) {
                 AnnounceResponse resp;
@@ -1106,7 +944,6 @@ int tracker_announce(socket_t sock, struct sockaddr_in *tracker_addr, u64 connec
                     printf("  Leechers: %u\n", resp.leechers);
                     printf("  Interval: %u seconds\n", resp.interval);
 
-                    // Parse peer list
                     size_t peer_data_size = n - sizeof(AnnounceResponse);
 
                     if (peer_data_size % sizeof(Peer) != 0) {
@@ -1114,19 +951,15 @@ int tracker_announce(socket_t sock, struct sockaddr_in *tracker_addr, u64 connec
                         return -1;
                     }
 
-
                     size_t num_peers = peer_data_size / sizeof(Peer);
 
                     if (num_peers > 0) {
-                        Peer *peer_list = (Peer*)(buffer + sizeof(AnnounceResponse));
                         Peer *peers = arena_alloc(arena, num_peers * sizeof(Peer));
-                        memcpy(peers, peer_list, num_peers * sizeof(Peer));
+                        if (!peers) return -1;
+                        memcpy(peers, buffer + sizeof(AnnounceResponse), num_peers * sizeof(Peer));
 
                         *peers_out = peers;
                         *peer_count_out = num_peers;
-                    } else {
-                        *peers_out = NULL;
-                        *peer_count_out = 0;
                     }
 
                     printf("Announce successful!\n");
@@ -1143,23 +976,21 @@ int tracker_announce(socket_t sock, struct sockaddr_in *tracker_addr, u64 connec
     return -1;
 }
 
-
-
 // total size is 68 bytes
 typedef struct {
-    u8 pstrlen; // 19 length of string "BitTorrent protocol"
-    u8 pstr[19]; // the string "BitTorrent protocol" 
-    u8 reserved[8]; // Feature flags, all zeros for now
-    u8 info_hash[20]; // SHA-1 hash of info dict
-    u8 peer_id[20]; // our peer ID
-} __attribute__((packed)) Handshake; // not packed bytes
-
+    u8 pstrlen;      // 19 length of string "BitTorrent protocol"
+    u8 pstr[19];     // the string "BitTorrent protocol"
+    u8 reserved[8];  // Feature flags, all zeros for now
+    u8 info_hash[20];// SHA-1 hash of info dict
+    u8 peer_id[20];  // our peer ID
+} __attribute__((packed)) Handshake;
 
 Handshake *build_handshake(Arena *arena, const u8 info_hash[20], const u8 peer_id[20]) {
     Handshake *hs = arena_alloc(arena, sizeof(Handshake));
+    if (!hs) return NULL;
 
     hs->pstrlen = 19;
-    memcpy(hs->pstr,  "BitTorrent protocol", 19);
+    memcpy(hs->pstr, "BitTorrent protocol", 19);
     memset(hs->reserved, 0, 8);
     memcpy(hs->info_hash, info_hash, 20);
     memcpy(hs->peer_id, peer_id, 20);
@@ -1167,17 +998,9 @@ Handshake *build_handshake(Arena *arena, const u8 info_hash[20], const u8 peer_i
     return hs;
 }
 
-
-
-
-// connect to peer
-// 1. if peer is connectable then connect to next peer
-//    get peer list instead and if timeout lapses then try connecting to next peer;
-
-
 // Message types
 typedef enum {
-    MSG_KEEP_ALIVE = 20,
+    MSG_KEEP_ALIVE = 20,   // internal sentinel: a length-0 message has no type byte on the wire
     MSG_CHOKE = 0,
     MSG_UNCHOKE = 1,
     MSG_INTERESTED = 2,
@@ -1190,24 +1013,66 @@ typedef enum {
     MSG_PORT = 9
 } MessageType;
 
+// ---------------------------------------------------------------------------
+// Socket helpers
+// ---------------------------------------------------------------------------
 
+// Read exactly n bytes.
+//   0  = success
+//  -1  = connection closed / error / timeout in the middle of the data
+//  -2  = clean timeout with nothing received yet (nothing consumed from the stream)
+static int recv_all(socket_t s, void *buf, size_t n) {
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = recv(s, (char *)buf + got, n - got, 0);
+        if (r > 0) { got += (size_t)r; continue; }
+        if (r == 0) return -1;                                   // peer closed
+        if (errno == EINTR) continue;
+        if ((errno == EAGAIN || errno == EWOULDBLOCK) && got == 0) return -2;
+        return -1;
+    }
+    return 0;
+}
 
-// Add this helper function to check if peer has a specific piece
-// STEP 1: Divide the piece index by 8 to get the byte index
-// STEP 2: GET the bit index of the piece index 
-// STEP 3: SHIFT the byte from the bit index to the right using >> (bit index) 
-// STEP 4: Mask with & 1; Result will be either 1(peer has a piece) or 0(peer has no piece)
+// Write exactly n bytes. MSG_NOSIGNAL: a dead peer gives EPIPE instead of killing us with SIGPIPE.
+static int send_all(socket_t s, const void *buf, size_t n) {
+    size_t sent = 0;
+    while (sent < n) {
+        ssize_t r = send(s, (const char *)buf + sent, n - sent, MSG_NOSIGNAL);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return -1;
+        sent += (size_t)r;
+    }
+    return 0;
+}
+
+// The ONLY place a peer socket is closed. Safe to call more than once.
+static void peer_close(PeerConnection *peer) {
+    if (peer && peer->sock != INVALID_SOCKET_VALUE) {
+        close_socket(peer->sock);
+        peer->sock = INVALID_SOCKET_VALUE;
+    }
+}
+
+// Does the peer have this piece? Bitfield bits are big-endian within each byte:
+// piece 0 is the MSB of byte 0.
 int peer_has_piece(PeerConnection *peer, u32 piece_index) {
     if (!peer->bitfield) return 0;
-    
+
     u32 byte_idx = piece_index / 8;
-    u32 bit_idx = 7 - (piece_index % 8);  // BitTorrent uses big-endian bit ordering
-    
+    u32 bit_idx = 7 - (piece_index % 8);
+
     if (byte_idx >= peer->bitfield_len) return 0;
-    
+
     return (peer->bitfield[byte_idx] >> bit_idx) & 1;
 }
 
+// Record a HAVE message
+static void peer_set_piece(PeerConnection *peer, u32 piece_index) {
+    u32 byte_idx = piece_index / 8;
+    if (peer->bitfield && byte_idx < peer->bitfield_len)
+        peer->bitfield[byte_idx] |= (u8)(1u << (7 - (piece_index % 8)));
+}
 
 // Print bitfield for debugging
 void print_bitfield(PeerConnection *peer, u32 total_pieces) {
@@ -1219,373 +1084,250 @@ void print_bitfield(PeerConnection *peer, u32 total_pieces) {
     printf("\n");
 }
 
-// Receive a message from peer
-// Typical Bittorent peer message strucuture: [4 bytes: length][1 byte: type][N bytes: payload]
-int peer_recv_message(PeerConnection *peer, u8 *type_out, u8 *payload, u32 *payload_len_out, u32 max_payload) {
-    // Read length field (4 bytes)
+// Receive one message: [4 bytes: length][1 byte: type][N bytes: payload]
+// Returns 0 ok, -1 fatal (drop the peer), -2 timeout with nothing read (safe to retry).
+int peer_recv_message(PeerConnection *peer, u8 *type_out, u8 *payload,
+                      u32 *payload_len_out, u32 max_payload) {
     u8 len_bytes[4];
-    // copy  4 bytes of the bittorent message to the len bytes buffer
-    // this moves the kernel pointer up to 4 bytes 
-    // subsequent recv will copy from  from message type and payload
-    ssize_t n = recv(peer->sock, (char*)len_bytes, 4, 0);
-    /*if (n != 4) {*/
-    /*    if (n == 0) {*/
-    /*        printf("Peer closed connection\n");*/
-    /*    } else if (n < 0) {*/
-    /*        perror("recv");*/
-    /*    } else {*/
-    /*        fprintf(stderr, "Incomplete length field\n");*/
-    /*    }*/
-    /*    return -1;*/
-    /*}*/
+    int rc = recv_all(peer->sock, len_bytes, 4);
+    if (rc == -2) return -2;
+    if (rc != 0) return -1;
 
+    u32 net_len;
+    memcpy(&net_len, len_bytes, 4);          // memcpy: no unaligned/aliasing UB
+    u32 msg_len = ntohl(net_len);
 
-    if (n < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            // timeout expired, no data yet — not a real error
-            return -2;  // distinct return code for timeout
-        }
-        perror("recv");
-        return -1;  // real error
-    }
-    if (n == 0) {
-        printf("Peer closed connection\n");
-        return -1;
-    }
-    
-    u32 msg_len = ntohl(*(u32*)len_bytes);
-    
-    // Keep-alive message (length = 0)
-    // A length of 0 is a special case — it means keep-alive, which has no type byte and no payload
-    // the next message might be a keep alive message and not necessarily a bitfield message so make sure you handle that
+    // length 0 = keep-alive: no type byte, no payload
     if (msg_len == 0) {
         *payload_len_out = 0;
         *type_out = MSG_KEEP_ALIVE;
         peer->last_message_time = time(NULL);
         return 0;
     }
-    
-    // Read type + payload
-    // this is just there to make sure that the bitfield message is not larger than the size we allocated to store the bitfield, the +1 is the byte for the message type
-    if (msg_len > max_payload + 1) {
+
+    // too big for the caller's buffer: the stream is now desynced, so drop the peer
+    if (msg_len - 1 > max_payload) {
         fprintf(stderr, "Message too large: %u bytes\n", msg_len);
         return -1;
     }
-    
-    // create space to store the bitfield
-    u8 buffer[msg_len];
-    // to track the amount we have copied
-    size_t total = 0;
 
-    // receive and copy  the message to buffer
-    while (total < msg_len) {
-        n = recv(peer->sock, (char*)buffer + total, msg_len - total, 0);
-        if (n <= 0) {
-            fprintf(stderr, "Connection closed or error\n");
-            return -1;
-        }
-        total += n;
-    }
-    
-    // save the message type
-    *type_out = buffer[0];
+    u8 type;
+    if (recv_all(peer->sock, &type, 1) != 0) return -1;   // timeout mid-message is fatal
+    *type_out = type;
 
-
-    // for the payload received
     *payload_len_out = msg_len - 1;
-    if (*payload_len_out > 0) {
-        memcpy(payload, buffer + 1, *payload_len_out);
-    }
-    
+    if (msg_len > 1 && recv_all(peer->sock, payload, msg_len - 1) != 0) return -1;
+
     peer->last_message_time = time(NULL);
     return 0;
 }
 
-// Count how many pieces the peer has
-u32 peer_count_pieces(PeerConnection *peer) {
+// Count how many of the torrent's pieces the peer has
+u32 peer_count_pieces(PeerConnection *peer, u32 total_pieces) {
     if (!peer->bitfield) return 0;
-    
+
     u32 count = 0;
-    for (size_t i = 0; i < peer->bitfield_len * 8; i++) {
-        if (peer_has_piece(peer, i)) {
-            count++;
-        }
+    for (u32 i = 0; i < total_pieces; i++) {
+        if (peer_has_piece(peer, i)) count++;
     }
     return count;
 }
 
-// Receive and parse bitfield message
+// Read the peer's initial bitfield. Peers with no pieces may legitimately send nothing,
+// so a quiet peer is not an error: it just ends up advertising zero pieces.
 int peer_receive_bitfield(PeerConnection *peer, u32 expected_pieces, Arena *arena) {
-    printf("Waiting for bitfield message...\n");
-    
-    u8 msg_type;
-    u8 payload[8192];  // Bitfield can be large for torrents with many pieces
-    u32 payload_len;
-    
-    // Set a timeout for receiving bitfield
-    int timeout_attempts = 0;
-    while (timeout_attempts < 10) {
-        if (peer_recv_message(peer, &msg_type, payload, &payload_len, sizeof(payload)) < 0) {
-            timeout_attempts++;
-            continue;
+    usize len = ((usize)expected_pieces + 7) / 8;
+
+    peer->bitfield = arena_alloc(arena, len);
+    u8 *payload = arena_alloc(arena, len + 16);
+    if (!peer->bitfield || !payload) return -1;
+    memset(peer->bitfield, 0, len);
+    peer->bitfield_len = len;      // so HAVE messages can always be recorded
+
+    for (int tries = 0; tries < 5; tries++) {          // skip a few keep-alives
+        u8 type;
+        u32 plen;
+        int rc = peer_recv_message(peer, &type, payload, &plen, (u32)(len + 16));
+        if (rc == -2) return 0;      // peer sent nothing: no pieces advertised (yet)
+        if (rc < 0) return -1;       // connection is dead
+
+        if (type == MSG_KEEP_ALIVE) continue;
+
+        if (type == MSG_BITFIELD) {
+            memcpy(peer->bitfield, payload, plen < len ? plen : len);
+            printf("  Peer %s:%u has %u/%u pieces\n", peer->ip, peer->port,
+                   peer_count_pieces(peer, expected_pieces), expected_pieces);
+        } else if (type == MSG_HAVE && plen == 4) {
+            u32 n;
+            memcpy(&n, payload, 4);
+            peer_set_piece(peer, ntohl(n));
+        } else if (type == MSG_UNCHOKE) {
+            peer->peer_choking = 0;
         }
-        
-        if (msg_type == MSG_BITFIELD) {
-            printf("✓ Received bitfield message (%u bytes)\n", payload_len);
-            
-            // Validate bitfield size
-            // Bitfield should be ceil(num_pieces / 8) bytes
-            u32 expected_bitfield_len = (expected_pieces + 7) / 8;
-            
-            if (payload_len < expected_bitfield_len) {
-                fprintf(stderr, "Warning: Bitfield smaller than expected (%u < %u)\n", 
-                        payload_len, expected_bitfield_len);
-            }
-            
-            if (payload_len > expected_bitfield_len) {
-                fprintf(stderr, "Warning: Bitfield larger than expected (%u > %u)\n", 
-                        payload_len, expected_bitfield_len);
-            }
-            
-            // Store bitfield
-            peer->bitfield = arena_alloc(arena, payload_len);
-            memset(peer->bitfield, 0, payload_len);
-            memcpy(peer->bitfield, payload, payload_len);
-            peer->bitfield_len = payload_len;
-            
-            printf("Bitfield hexdump");
-            hexdump_ascii(peer->bitfield, payload_len);
-            // Count pieces
-            u32 pieces_count = peer_count_pieces(peer);
-            printf("  Peer has %u/%u pieces\n", pieces_count, expected_pieces);
-            print_bitfield(peer, expected_pieces);
-            
-            return 0;
-            
-        } else if (msg_type == MSG_KEEP_ALIVE) {
-            // Ignore keep-alive
-            continue;
-            
-            // MSG_HAVE means the peer just finished downloading a piece and is announcing it. 
-        } else if (msg_type == MSG_HAVE) {
-            // Some peers may send HAVE messages instead of/before bitfield
-            printf("Note: Peer sent HAVE message before bitfield\n");
-            timeout_attempts++;
-            continue;
-        } else {
-            printf("Unexpected message before bitfield: type=%u\n", msg_type);
-            timeout_attempts++;
-            continue;
-        }
+        return 0;
     }
-    
-    fprintf(stderr, "Timeout waiting for bitfield\n");
-    return -1;
+    return 0;
 }
 
-
-// Step 1: Connect to peer and perform handshake
-u32 peer_connect(PeerConnection *peer, const u8 info_hash[20], const u8 peer_id[20], Arena *arena, u32 num_pieces) {
+// Connect to a peer and perform the handshake + initial bitfield exchange
+int peer_connect(PeerConnection *peer, const u8 info_hash[20], const u8 peer_id[20],
+                 Arena *arena, u32 num_pieces) {
     printf("Connecting to peer %s:%u\n", peer->ip, peer->port);
-    
-    // Resolve IP
+
     struct sockaddr_in addr = {0};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(peer->port);
-    
+
     if (inet_pton(AF_INET, peer->ip, &addr.sin_addr) <= 0) {
         fprintf(stderr, "Invalid IP address: %s\n", peer->ip);
         return -1;
     }
-    
-    // Create TCP socket
+
     peer->sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (peer->sock == INVALID_SOCKET_VALUE) {
         perror("socket");
         return -1;
     }
-    
+
+    // Non-blocking connect so we can bound it with select()
     int flags = fcntl(peer->sock, F_GETFL, 0);
-    if (flags == -1) {
-        perror("fcntl F_GETFL");
-        close_socket(peer->sock);
+    if (flags == -1 || fcntl(peer->sock, F_SETFL, flags | O_NONBLOCK) == -1) {
+        perror("fcntl");
+        peer_close(peer);
         return -1;
     }
-    if (fcntl(peer->sock, F_SETFL, flags & ~O_NONBLOCK) == -1) {
-        perror("fcntl F_SETFL");
-        close_socket(peer->sock);
+
+    int ret = connect(peer->sock, (struct sockaddr *)&addr, sizeof(addr));
+    if (ret < 0 && errno != EINPROGRESS) {
+        perror("connect");
+        peer_close(peer);
         return -1;
     }
-    
-    struct timeval tv;
-    tv.tv_sec = 15;
-    tv.tv_usec = 0;
-    if (setsockopt(peer->sock, SOL_SOCKET, SO_RCVTIMEO, (struct timeval*)&tv, sizeof(tv)) < 0) {
-        perror("setsockopt SO_RCVTIMEO");
-    }
-    if (setsockopt(peer->sock, SOL_SOCKET, SO_SNDTIMEO, (struct timeval*)&tv, sizeof(tv)) < 0) {
-        perror("setsockopt SO_SNDTIMEO");
-    }
 
-    printf("Attempting connection (10 second timeout)...\n\n\n\n");
-    
-
-    flags = fcntl(peer->sock, F_GETFL, 0);
-    fcntl(peer->sock, F_SETFL, flags | O_NONBLOCK);
-    
-    int ret = connect(peer->sock, (struct sockaddr*)&addr, sizeof(addr));
-    
-    int error_code = errno;
-    int in_progress = (error_code == EINPROGRESS);
-    
-    // If connection is in progress or would block, wait with select
-    if (ret < 0 && in_progress) {
-        fd_set writefds, errorfds;
+    if (ret < 0) {  // in progress
+        fd_set writefds;
         struct timeval tv;
-        tv.tv_sec = 2;
+        tv.tv_sec = PEER_CONNECT_TIMEOUT;
         tv.tv_usec = 0;
-        
+
         FD_ZERO(&writefds);
-        FD_ZERO(&errorfds);
         FD_SET(peer->sock, &writefds);
-        FD_SET(peer->sock, &errorfds);
-        
-        ret = select((int)peer->sock + 1, NULL, &writefds, &errorfds, &tv);
-        
+
+        ret = select(peer->sock + 1, NULL, &writefds, NULL, &tv);
         if (ret < 0) {
             perror("select");
-            close_socket(peer->sock);
+            peer_close(peer);
             return -1;
         } else if (ret == 0) {
-            fprintf(stderr, "Connection timeout\n");
-            close_socket(peer->sock);
-            return -1;
-        } else if (FD_ISSET(peer->sock, &errorfds)) {
-            fprintf(stderr, "Connection refused or failed\n");
-            close_socket(peer->sock);
+            fprintf(stderr, "Connection timeout (%s:%u)\n", peer->ip, peer->port);
+            peer_close(peer);
             return -1;
         }
-        
-        // Connection succeeded, verify it with getsockopt
+
         int connect_error = 0;
         socklen_t len = sizeof(connect_error);
-        
-        if (getsockopt(peer->sock, SOL_SOCKET, SO_ERROR, (char*)&connect_error, &len) < 0) {
+        if (getsockopt(peer->sock, SOL_SOCKET, SO_ERROR, &connect_error, &len) < 0) {
             perror("getsockopt");
-            close_socket(peer->sock);
+            peer_close(peer);
             return -1;
         }
-        
         if (connect_error != 0) {
-            fprintf(stderr, "Connection failed: %s\n", strerror(connect_error));
-            close_socket(peer->sock);
+            fprintf(stderr, "Connection failed (%s:%u): %s\n", peer->ip, peer->port,
+                    strerror(connect_error));
+            peer_close(peer);
             return -1;
         }
-    } else if (ret < 0) {
-        perror("connect");
-        close_socket(peer->sock);
-        return -1;
     }
-    
+
+    // Back to blocking mode, with I/O timeouts
     flags = fcntl(peer->sock, F_GETFL, 0);
     fcntl(peer->sock, F_SETFL, flags & ~O_NONBLOCK);
-    
-    printf("Connected! Sending handshake...\n");
-    printf("Connected to peer %s:%u\n", peer->ip, peer->port);
 
+    struct timeval tv;
+    tv.tv_sec = PEER_IO_TIMEOUT;
+    tv.tv_usec = 0;
+    if (setsockopt(peer->sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0)
+        perror("setsockopt SO_RCVTIMEO");
+    if (setsockopt(peer->sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) < 0)
+        perror("setsockopt SO_SNDTIMEO");
 
-      // Send handshake
-    // Handshake hs = {0};
-    // hs.pstrlen = 19;
-    // memcpy(hs.pstr, "BitTorrent protocol", 19);
-    // memset(hs.reserved, 0, 8);
-    // memcpy(hs.info_hash, info_hash, 20);
-    // memcpy(hs.peer_id, peer_id, 20);
+    printf("Connected to peer %s:%u, sending handshake...\n", peer->ip, peer->port);
+
     Handshake *hs = build_handshake(arena, info_hash, peer_id);
-
-    // if what is received from peer is not equal to size of handshake or 68 bytes then
-    if(send(peer->sock, (char*)hs, sizeof(Handshake), 0)  != sizeof(Handshake)) {
-        fprintf(stderr, "Failed to send handshake\n");
-        close_socket(peer->sock);
-        return -1;
-    }
-
-    //  Handshake hs_recv = {0};
     Handshake *hs_recv = arena_alloc(arena, sizeof(Handshake));
-    memset(hs_recv, 0, sizeof(Handshake));
-
-    isize n = recv(peer->sock, (char*)hs_recv, sizeof(Handshake), 0);
-
-    if(n != sizeof(Handshake)) {
-        fprintf(stderr, "Failed to receive handshake (got %zu bytes)\n", n);
-        close_socket(peer->sock);
+    if (!hs || !hs_recv) {
+        peer_close(peer);
         return -1;
     }
 
+    if (send_all(peer->sock, hs, sizeof(Handshake)) != 0) {
+        fprintf(stderr, "Failed to send handshake\n");
+        peer_close(peer);
+        return -1;
+    }
+
+    memset(hs_recv, 0, sizeof(Handshake));
+    if (recv_all(peer->sock, hs_recv, sizeof(Handshake)) != 0) {
+        fprintf(stderr, "Failed to receive handshake\n");
+        peer_close(peer);
+        return -1;
+    }
 
     if (hs_recv->pstrlen != 19 || memcmp(hs_recv->pstr, "BitTorrent protocol", 19) != 0) {
-        fprintf(stderr, "Failed to receive handshake (got %zu bytes)\n", n);
-        close_socket(peer->sock);
+        fprintf(stderr, "Bad handshake protocol string\n");
+        peer_close(peer);
         return -1;
     }
-
-
 
     if (memcmp(hs_recv->info_hash, info_hash, 20) != 0) {
         fprintf(stderr, "Info hash mismatch!\n");
-        close_socket(peer->sock);
+        peer_close(peer);
         return -1;
     }
 
-    printf("✓ Handshake successful! Connected to peer %s:%u\n", peer->ip, peer->port);
+    printf("Handshake successful with %s:%u\n", peer->ip, peer->port);
 
+    // The peer may now send a bitfield: one bit per piece saying what it has.
+    if (peer_receive_bitfield(peer, num_pieces, arena) < 0) {
+        peer_close(peer);
+        return -1;
+    }
 
-    // Afer receiving a handshake you may receive bitfield message which is an arry of bytes of the pieces the peers have 
-    // Each bit in the byte array states whether the peer has a piece or not which we will use to ask the piece from a peer
-
-    peer_receive_bitfield(peer, num_pieces, arena);
-    
     peer->last_message_time = time(NULL);
     return 0;
 }
 
-
 // Send a message to peer
 int peer_send_message(PeerConnection *peer, u8 type, const u8 *payload, u32 payload_len) {
-    // Build message: [length (4 bytes)][type (1 byte)][payload]
+    // [length (4 bytes)][type (1 byte)][payload]
     u8 buffer[payload_len + 5];
     u32 message_len = htonl(payload_len + 1);  // +1 for type byte
-    
+
     memcpy(buffer, &message_len, 4);
     buffer[4] = type;
     if (payload_len > 0) {
         memcpy(buffer + 5, payload, payload_len);
     }
-    
-    if (send(peer->sock, (char*)buffer, sizeof(buffer), 0) != (ssize_t)sizeof(buffer)) {
+
+    if (send_all(peer->sock, buffer, sizeof(buffer)) != 0) {
         perror("send");
         return -1;
     }
-    
+
     peer->last_message_time = time(NULL);
     return 0;
 }
-
-
 
 typedef struct {
     u32 index;
     u32 begin;
     u32 length;
-
 } __attribute__((packed)) RequestMessage;
-
 
 typedef struct {
     u32 index;
     u32 begin;
-}__attribute__((packed)) PieceMessage;
-
+} __attribute__((packed)) PieceMessage;
 
 int peer_request_block(PeerConnection *peer, u32 piece_index, u32 block_offset, u32 block_size) {
     RequestMessage req = {
@@ -1593,185 +1335,181 @@ int peer_request_block(PeerConnection *peer, u32 piece_index, u32 block_offset, 
         .begin = htonl(block_offset),
         .length = htonl(block_size)
     };
-    
-    return peer_send_message(peer, MSG_REQUEST, (u8*)&req, sizeof(req));
+
+    return peer_send_message(peer, MSG_REQUEST, (u8 *)&req, sizeof(req));
 }
-
-
 
 int peer_download_piece(PeerConnection *peer, u32 piece_index, u32 piece_size, u8 *piece_data) {
     printf("\nDownloading piece %u from %s:%u\n", piece_index, peer->ip, peer->port);
-    
-    // Send interested message
-    if (peer_send_message(peer, MSG_INTERESTED, NULL, 0) < 0) {
-        fprintf(stderr, "Failed to send interested\n");
-        return -1;
-    }
-    peer->am_interested = 1;
-    
-    // Wait for unchoke
-    printf("Waiting for peer to unchoke...\n");
-    int got_unchoke = 0;
-    int timeout_count = 0;
-    
-    while (!got_unchoke && timeout_count < 30) {
-        u8 msg_type;
-        u8 payload[1024];
-        u32 payload_len;
 
-//        if (peer_recv_message(peer, &msg_type, payload, &payload_len, sizeof(payload)) < 0) {
-//            timeout_count++;
-//            continue;
-//        }
-
-        int result = peer_recv_message(peer, &msg_type, payload, &payload_len, sizeof(payload));
-
-
-        if (result == -2) {
-            // just a timeout, keep waiting, don't increment counter
-            continue;
+    // Only negotiate if we're currently choked (first piece, or choked again since)
+    if (peer->peer_choking) {
+        if (!peer->am_interested) {
+            if (peer_send_message(peer, MSG_INTERESTED, NULL, 0) < 0) {
+                fprintf(stderr, "Failed to send interested\n");
+                return -1;
+            }
+            peer->am_interested = 1;
         }
-        if (result < 0) {
-            // real error, give up on this peer
-            return -1;
-        }
-        
-        
-        switch (msg_type) {
-            case MSG_UNCHOKE:
-                printf("Peer unchoked!\n");
-                peer->peer_choking = 0;
-                got_unchoke = 1;
-                break;
-            case MSG_CHOKE:
-                printf("Peer choked\n");
-                peer->peer_choking = 1;
-                break;
-            case MSG_BITFIELD:
-                printf("Received bitfield (%u bytes)\n", payload_len);
-                break;
-            case MSG_HAVE:
-                break;  // Ignore individual have messages
-            case MSG_KEEP_ALIVE:
-                break;
-            default:
-                printf("Unexpected message type: %u\n", msg_type);
+
+        // FIX: bounded by a wall-clock deadline. Previously a recv timeout never
+        // incremented the counter, so a peer that never unchoked hung the thread forever.
+        printf("Waiting for peer to unchoke...\n");
+        time_t deadline = time(NULL) + UNCHOKE_TIMEOUT;
+
+        while (peer->peer_choking) {
+            if (time(NULL) >= deadline) {
+                fprintf(stderr, "Timeout waiting for unchoke\n");
+                return -1;
+            }
+
+            u8 msg_type;
+            u8 payload[1024];
+            u32 payload_len;
+
+            int rc = peer_recv_message(peer, &msg_type, payload, &payload_len, sizeof(payload));
+            if (rc == -2) continue;     // recv timeout; the deadline bounds the loop
+            if (rc < 0) return -1;      // real error: give up on this peer
+
+            switch (msg_type) {
+                case MSG_UNCHOKE:
+                    printf("Peer unchoked!\n");
+                    peer->peer_choking = 0;
+                    break;
+                case MSG_CHOKE:
+                    peer->peer_choking = 1;
+                    break;
+                case MSG_HAVE:
+                    if (payload_len == 4) {
+                        u32 n;
+                        memcpy(&n, payload, 4);
+                        peer_set_piece(peer, ntohl(n));
+                    }
+                    break;
+                default:
+                    break;
+            }
         }
     }
-    
-    if (!got_unchoke) {
-        fprintf(stderr, "Timeout waiting for unchoke\n");
-        return -1;
-    }
-    
-    // Download piece in blocks
+
+    // Download the piece in blocks
     u32 downloaded = 0;
     while (downloaded < piece_size) {
-        u32 block_size = (piece_size - downloaded < BLOCK_SIZE) ?  (piece_size - downloaded) : BLOCK_SIZE;
-        
-        printf("Requesting block at offset %u (size %u)...\n", downloaded, block_size);
-        
+        u32 block_size = (piece_size - downloaded < BLOCK_SIZE) ? (piece_size - downloaded) : BLOCK_SIZE;
+
         if (peer_request_block(peer, piece_index, downloaded, block_size) < 0) {
             fprintf(stderr, "Failed to request block\n");
             return -1;
         }
-        
-        // Receive piece message
+
         u8 msg_type;
         u8 payload[BLOCK_SIZE + 8];
         u32 payload_len;
-        
+
+        int got_block = 0;
         int retries = 0;
-        while (retries < 3) {
-            if (peer_recv_message(peer, &msg_type, payload, &payload_len, sizeof(payload)) < 0) {
-                retries++;
-                continue;
-            }
-            
+        while (!got_block && retries < 3) {
+            int rc = peer_recv_message(peer, &msg_type, payload, &payload_len, sizeof(payload));
+            if (rc == -2) { retries++; continue; }     // timeout, nothing consumed
+            if (rc < 0) return -1;                     // dead connection: don't spin on it
+
             if (msg_type == MSG_PIECE) {
                 if (payload_len < 8) {
                     fprintf(stderr, "Invalid piece message\n");
                     retries++;
                     continue;
                 }
-                
-                PieceMessage *pm = (PieceMessage*)payload;
+
+                PieceMessage *pm = (PieceMessage *)payload;
                 u32 recv_index = ntohl(pm->index);
                 u32 recv_begin = ntohl(pm->begin);
                 u32 data_len = payload_len - 8;
-                
-                if (recv_index != piece_index || recv_begin != downloaded) {
-                    printf("Unexpected piece data (expected index %u offset %u, got %u offset %u)\n",
-                           piece_index, downloaded, recv_index, recv_begin);
+
+                // FIX: data_len must equal what we asked for, otherwise a peer can make us
+                // memcpy past the end of piece_data.
+                if (recv_index != piece_index || recv_begin != downloaded || data_len != block_size) {
+                    printf("Unexpected piece data (expected index %u offset %u len %u, got %u offset %u len %u)\n",
+                           piece_index, downloaded, block_size, recv_index, recv_begin, data_len);
                     retries++;
                     continue;
                 }
-                
+
                 memcpy(piece_data + downloaded, payload + 8, data_len);
                 downloaded += data_len;
-                printf("Downloaded %u/%u bytes\n", downloaded, piece_size);
-                break;
-                
+                got_block = 1;
+
             } else if (msg_type == MSG_KEEP_ALIVE) {
                 continue;
             } else if (msg_type == MSG_CHOKE) {
                 fprintf(stderr, "Peer choked us\n");
+                peer->peer_choking = 1;
                 return -1;
             } else if (msg_type == MSG_HAVE) {
-                continue;  // ← add this, don't count as retry
+                if (payload_len == 4) {
+                    u32 n;
+                    memcpy(&n, payload, 4);
+                    peer_set_piece(peer, ntohl(n));
+                }
+                continue;      // not counted as a retry
             } else {
-                printf("Unexpected message type: %u\n", msg_type);
                 retries++;
             }
         }
-        
-        if (retries >= 3) {
+
+        if (!got_block) {
             fprintf(stderr, "Failed to receive block\n");
             return -1;
         }
     }
-    
-    printf("Piece %u downloaded successfully!\n", piece_index);
+
+    printf("Piece %u downloaded (%u bytes)\n", piece_index, piece_size);
     return 0;
 }
 
-
-
 int verify_piece(u8 *piece_data, usize piece_length, piece_hash expected_hash) {
-    printf("Expected hash: ");
-    print_single_hash(expected_hash.data);
-
     u8 computed_hash[20];
-    SHA1(piece_data, piece_length, computed_hash);
+    sha1_digest(piece_data, piece_length, computed_hash);
 
-    printf("Expected hash: ");
-    print_single_hash(computed_hash);
     if (memcmp(computed_hash, expected_hash.data, 20) == 0) {
         printf("Piece verified OK\n");
         return 0;
-    } else {
-        printf("Piece verification FAILED!\n");
-        return -1;
     }
 
-    return 0;
+    printf("Piece verification FAILED!\n  Expected: ");
+    print_single_hash(expected_hash.data);
+    printf("  Computed: ");
+    print_single_hash(computed_hash);
+    return -1;
 }
 
+// ---------------------------------------------------------------------------
+// Path helpers
+// ---------------------------------------------------------------------------
 
-int create_directory_structure(const char *path) { 
-#ifdef _WIN32
-    if(CreateDirectoryA(path, NULL) || GetLastError() == ERROR_ALREADY_EXISTS ){
-        return 0;
+// A single path component from a torrent must be a plain name: no "..", no "/",
+// no embedded NUL. Otherwise a malicious torrent can write outside the output dir.
+static int safe_component(const char *s, size_t len) {
+    if (len == 0) return 0;
+    if (strlen(s) != len) return 0;                      // embedded NUL
+    if (strcmp(s, ".") == 0 || strcmp(s, "..") == 0) return 0;
+    if (memchr(s, '/', len)) return 0;
+    return 1;
+}
+
+// mkdir -p
+static int mkdir_p(const char *path) {
+    char tmp[1024];
+    if (snprintf(tmp, sizeof(tmp), "%s", path) >= (int)sizeof(tmp)) return -1;
+
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+            *p = '/';
+        }
     }
-
-    return -1;
-#else
-    if(mkdir(path, 0755) == 0 || errno == EEXIST ){
-        return 0;
-    }
-
-    return -1;
-#endif
+    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+    return 0;
 }
 
 typedef struct {
@@ -1783,33 +1521,14 @@ typedef struct {
     Arena *arena;          // pointer, not value
 } DownloadWorkerArgs;
 
-
-int get_next_piece(DownloadState *state) {
-    pthread_mutex_lock(&state->lock);
-
-    for(usize i = 0; i < state->num_pieces; i++) {
-        // if the piece is missing then state that piece as missing then say that
-        // you are downloading that piece and return that piece index
-        if (state->pieces[i].state == PIECE_MISSING) {
-            state->pieces[i].state = PIECE_DOWNLOADING;
-            pthread_mutex_unlock(&state->lock);
-            return i;
-        }
-
-    }
-
-    pthread_mutex_unlock(&state->lock);
-    return -1;
-}
-
-
-PeerConnection *peer_create(char ip[20], u16 port, Arena *arena) {
+PeerConnection *peer_create(const char *ip, u16 port, Arena *arena) {
     PeerConnection *peer = arena_alloc(arena, sizeof(PeerConnection));
+    if (!peer) return NULL;
 
     memset(peer, 0, sizeof(PeerConnection));
 
-    // initialize peer conneciton struct
-    strncpy(peer->ip, ip, sizeof(peer->ip) - 1);
+    snprintf(peer->ip, sizeof(peer->ip), "%s", ip);
+    peer->sock = INVALID_SOCKET_VALUE;    // FIX: memset left it at 0 == stdin
     peer->port = port;
     peer->am_choking = 1;
     peer->am_interested = 0;
@@ -1820,11 +1539,56 @@ PeerConnection *peer_create(char ip[20], u16 port, Arena *arena) {
     return peer;
 }
 
+// ---------------------------------------------------------------------------
+// Piece bookkeeping (all under state->lock)
+// ---------------------------------------------------------------------------
+
+static int all_verified_locked(DownloadState *st) {
+    for (usize i = 0; i < st->num_pieces; i++)
+        if (st->pieces[i].state != PIECE_VERIFIED) return 0;
+    return 1;
+}
+
+// Claim a MISSING piece that THIS peer has.
+// Returns the piece index, or -1 when this peer has nothing more to give us.
+// If pieces are in flight elsewhere they might fail back to MISSING, so we wait for
+// them instead of exiting early.
+static int claim_piece(DownloadState *st, PeerConnection *peer) {
+    pthread_mutex_lock(&st->lock);
+    for (;;) {
+        if (atomic_load(&st->stop_flag)) break;
+
+        int in_flight = 0, complete = 1;
+        for (usize i = 0; i < st->num_pieces; i++) {
+            PieceState s = st->pieces[i].state;
+            if (s != PIECE_VERIFIED) complete = 0;
+            if (s == PIECE_MISSING && peer_has_piece(peer, (u32)i)) {
+                st->pieces[i].state = PIECE_DOWNLOADING;
+                pthread_mutex_unlock(&st->lock);
+                return (int)i;
+            }
+            if (s == PIECE_DOWNLOADING) in_flight = 1;
+        }
+
+        if (complete || !in_flight) break;
+        pthread_cond_wait(&st->piece_done, &st->lock);
+    }
+    pthread_mutex_unlock(&st->lock);
+    return -1;
+}
+
+// Put a claimed piece back so another worker/peer can try it
+static void release_piece(DownloadState *st, u32 piece_index) {
+    pthread_mutex_lock(&st->lock);
+    st->pieces[piece_index].state = PIECE_MISSING;
+    pthread_cond_broadcast(&st->piece_done);
+    pthread_mutex_unlock(&st->lock);
+}
 
 void mark_piece_done(DownloadState *state, u32 piece_index) {
     pthread_mutex_lock(&state->lock);
-    state->pieces[piece_index].state = PIECE_VERIFIED;  // ← match what completion check expects
-    pthread_cond_signal(&state->piece_done);
+    state->pieces[piece_index].state = PIECE_VERIFIED;
+    pthread_cond_broadcast(&state->piece_done);    // broadcast: several threads may be waiting
     pthread_mutex_unlock(&state->lock);
 }
 
@@ -1840,294 +1604,302 @@ void print_progress(DownloadState *state) {
 
     double percent = (double)verified / state->num_pieces * 100.0;
 
-    // \033[2K clears the entire current line, \r returns to start
     fprintf(stderr, "\033[2K\r[%3.0f%%] %zu/%zu pieces verified, %zu in progress\n",
-            percent, verified, state->num_pieces, downloaded);
+            percent, verified, state->num_pieces, downloaded - verified);
     fflush(stderr);
 
     pthread_mutex_unlock(&state->lock);
 }
 
+// ---------------------------------------------------------------------------
+// Disk I/O: read or write the byte range of one piece, across file boundaries
+// ---------------------------------------------------------------------------
 
-static int write_piece(DownloadState *state, u32 piece_index,
-                       u8 *buf, usize piece_size) {
+static int io_all(int fd, u8 *buf, size_t n, off_t off, int is_write) {
+    size_t done = 0;
+    while (done < n) {
+        ssize_t r = is_write ? pwrite(fd, buf + done, n - done, off + (off_t)done)
+                             : pread(fd, buf + done, n - done, off + (off_t)done);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return -1;
+        done += (size_t)r;
+    }
+    return 0;
+}
 
-    if (!state->is_multi_file) {
-        off_t off = (off_t)piece_index * state->piece_length;
-        ssize_t n = pwrite(state->output_fd, buf, piece_size, off);
-        if (n != (ssize_t)piece_size) {
-            perror("pwrite single-file");
+static int piece_io(DownloadState *st, u32 piece_index, u8 *buf, usize piece_size, int is_write) {
+    u64 piece_start = (u64)piece_index * st->piece_length;
+    u64 piece_end = piece_start + piece_size;
+
+    if (!st->is_multi_file) {
+        if (io_all(st->output_fd, buf, piece_size, (off_t)piece_start, is_write) != 0) {
+            perror(is_write ? "pwrite single-file" : "pread single-file");
             return -1;
         }
         return 0;
     }
 
-    // Global byte range this piece covers in the concatenated stream
-    u64 piece_start = (u64)piece_index * state->piece_length;
-    u64 piece_end   = piece_start + piece_size;
-
-    for (usize i = 0; i < state->file_map.count; i++) {
-        FileEntry *fe = &state->file_map.files[i];
-
+    for (usize i = 0; i < st->file_map.count; i++) {
+        FileEntry *fe = &st->file_map.files[i];
         u64 file_end = fe->offset + fe->length;
 
-        // Skip files entirely outside this piece's range
-        if (file_end   <= piece_start) continue;
-        if (fe->offset >= piece_end)   break;
+        if (file_end <= piece_start) continue;   // file entirely before this piece
+        if (fe->offset >= piece_end) break;      // file entirely after this piece
 
-        // Clamp to the overlap region
         u64 overlap_start = piece_start > fe->offset ? piece_start : fe->offset;
-        u64 overlap_end   = piece_end   < file_end   ? piece_end   : file_end;
+        u64 overlap_end = piece_end < file_end ? piece_end : file_end;
+        if (overlap_end <= overlap_start) continue;
 
-        u64 buf_offset  = overlap_start - piece_start;  // offset into buf
-        u64 file_offset = overlap_start - fe->offset;   // offset into this file
-        u64 write_len   = overlap_end   - overlap_start;
+        u64 buf_offset = overlap_start - piece_start;
+        u64 file_offset = overlap_start - fe->offset;
+        u64 len = overlap_end - overlap_start;
 
-        ssize_t n = pwrite(fe->fd, buf + buf_offset,
-                           write_len, (off_t)file_offset);
-        if (n != (ssize_t)write_len) {
-            fprintf(stderr,
-                    "pwrite failed: file=%s file_off=%llu "
-                    "len=%llu got=%zd err=%s\n",
-                    fe->path,
-                    (unsigned long long)file_offset,
-                    (unsigned long long)write_len,
-                    n, strerror(errno));
+        if (io_all(fe->fd, buf + buf_offset, len, (off_t)file_offset, is_write) != 0) {
+            fprintf(stderr, "%s failed: file=%s file_off=%llu len=%llu err=%s\n",
+                    is_write ? "pwrite" : "pread", fe->path,
+                    (unsigned long long)file_offset, (unsigned long long)len, strerror(errno));
             return -1;
         }
     }
-
     return 0;
 }
 
+static int write_piece(DownloadState *state, u32 piece_index, u8 *buf, usize piece_size) {
+    return piece_io(state, piece_index, buf, piece_size, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Worker: takes peers from a shared counter, keeps ONE connection per peer, and
+// pulls every piece that peer has before moving on.
+// ---------------------------------------------------------------------------
 void *download_worker(void *arg) {
     DownloadWorkerArgs *a = (DownloadWorkerArgs *)arg;
+    DownloadState *st = a->state;
 
-    // Verify storage is ready before doing any work
-    if (a->state->is_multi_file) {
-        // Every file entry must have a valid open fd
-        for (usize i = 0; i < a->state->file_map.count; i++) {
-            assert(a->state->file_map.files[i].fd >= 0 &&
-                   "file_map fd not open — build_file_map failed?");
-        }
-    } else {
-        // Single file must have a valid seekable fd
-        struct stat st;
-        assert(a->state->output_fd >= 0);
-        assert(fstat(a->state->output_fd, &st) == 0);
-        assert(S_ISREG(st.st_mode) && "output_fd must be a regular file");
-    }
+    u8 *buf = malloc(st->piece_length);
 
-    u8 *buf = malloc(a->state->piece_length);
-    if (!buf) return NULL;
+    while (buf && !atomic_load(&st->stop_flag)) {
+        usize pi = atomic_fetch_add(&st->next_peer, 1);
+        if (pi >= a->peer_count) break;                 // no peers left to try
 
-    int piece_index;
+        // Everything allocated for this peer is scratch: reset when we're done with it.
+        size_t arena_save = a->arena->offset;
 
-    while (!atomic_load(&a->state->stop_flag) && (piece_index = get_next_piece(a->state)) >= 0) {
+        char ip[16];
+        peer_ip_to_str(&a->peers[pi], ip);
+        PeerConnection *peer = peer_create(ip, ntohs(a->peers[pi].port), a->arena);
 
-        size_t piece_size = a->state->pieces[piece_index].size;
-        int success = 0;
+        if (peer && peer_connect(peer, a->info_hash, a->peer_id, a->arena,
+                                 (u32)st->num_pieces) == 0) {
+            int idx;
+            while ((idx = claim_piece(st, peer)) >= 0) {
+                usize size = st->pieces[idx].size;
 
-        // ↓ Save arena offset ONCE per piece — all peer attempts for this
-        //   piece are scratch; reset after each attempt so the arena
-        //   never accumulates across the whole download.
-        size_t piece_arena_save = a->arena->offset;
-
-        for (size_t pi = 0; pi < a->peer_count && !success; pi++) {
-
-            // Reset to the save point before each peer attempt.
-            // Frees all PeerConnection, Handshake, bitfield allocs
-            // from the previous attempt without any individual free().
-            a->arena->offset = piece_arena_save;
-
-            char ip[16];
-            peer_ip_to_str(&a->peers[pi], ip);
-
-            PeerConnection *peer = peer_create(ip, ntohs(a->peers[pi].port), a->arena);
-
-            if (peer_connect(peer, a->info_hash, a->peer_id,
-                             a->arena, a->state->num_pieces) == 0) {
-
-                if (peer_download_piece(peer, piece_index,
-                                        piece_size, buf) == 0) {
-
-                    piece_hash expected = a->state->piece_hashes[piece_index];
-
-                    if (verify_piece(buf, piece_size, expected) == 0) {
-                        if (write_piece(a->state, piece_index, buf, piece_size) == 0) {
-                            mark_piece_done(a->state, piece_index);
-                            success = 1;
-                        }
-                    }
+                if (peer_download_piece(peer, (u32)idx, (u32)size, buf) == 0 &&
+                    verify_piece(buf, size, st->piece_hashes[idx]) == 0 &&
+                    write_piece(st, (u32)idx, buf, size) == 0) {
+                    mark_piece_done(st, (u32)idx);
+                } else {
+                    release_piece(st, (u32)idx);        // someone else can retry it
+                    break;                              // this peer is bad: move to the next
                 }
             }
-            close(peer->sock);
         }
 
-        // Reset back to piece save point after all peer attempts —
-        // whether success or failure, nothing from this piece is needed anymore.
-        a->arena->offset = piece_arena_save;
-
-        if (!success) {
-            pthread_mutex_lock(&a->state->lock);
-            a->state->pieces[piece_index].state = PIECE_MISSING;
-            pthread_cond_signal(&a->state->piece_done);
-            pthread_mutex_unlock(&a->state->lock);
-        }
+        if (peer) peer_close(peer);                     // the single close of this socket
+        a->arena->offset = arena_save;
     }
 
     free(buf);
-    atomic_fetch_sub(&a->state->active_downloads, 1);
-    pthread_mutex_lock(&a->state->lock);
-    pthread_cond_signal(&a->state->piece_done);
-    pthread_mutex_unlock(&a->state->lock);
+
+    pthread_mutex_lock(&st->lock);
+    atomic_fetch_sub(&st->active_downloads, 1);
+    pthread_cond_broadcast(&st->piece_done);
+    pthread_mutex_unlock(&st->lock);
     return NULL;
 }
 
+int download_all_pieces(DownloadState *state, Peer *peers, usize peer_count,
+                        const u8 info_hash[20], const u8 peer_id[20]) {
+    if (!state || state->num_pieces == 0 || peer_count == 0) return -1;
 
-
-int download_all_pieces(DownloadState *state, Peer *peers, usize peer_count, const u8 info_hash[20], Arena *arena) {
-    assert(state != NULL);
-    assert(state->output_fd >= 0);
-    assert(state->num_pieces > 0);
-
-    printf("Starting download of %zu pieces with %zu peers\n", state->num_pieces, peer_count);
-    
-
+    // Real runtime checks (an assert() would vanish under -DNDEBUG)
     if (state->is_multi_file) {
-        if (create_directory_structure(state->output_path) < 0) {
-            fprintf(stderr, "Failed to create output directory\n");
-            return -1;
+        for (usize i = 0; i < state->file_map.count; i++) {
+            if (state->file_map.files[i].fd < 0) {
+                fprintf(stderr, "file %zu is not open\n", i);
+                return -1;
+            }
         }
+    } else if (state->output_fd < 0) {
+        fprintf(stderr, "output file is not open\n");
+        return -1;
     }
 
-    //threading
-    u32 num_threads = 4;
+    printf("Starting download of %zu pieces with %zu peers\n", state->num_pieces, peer_count);
 
-    printf("Starting %d download threads\n", num_threads);
+    u32 num_threads = peer_count < NUM_WORKERS ? (u32)peer_count : NUM_WORKERS;
+    printf("Starting %u download threads\n", num_threads);
 
-    pthread_t threads[num_threads];
+    pthread_t threads[NUM_WORKERS];
+    int started[NUM_WORKERS] = {0};
+    DownloadWorkerArgs args[NUM_WORKERS];
 
-    state->active_downloads = num_threads;
+    atomic_init(&state->next_peer, 0);
+    atomic_init(&state->active_downloads, (int)num_threads);
 
-    u8 peer_id[20];
-    generate_peer_id(peer_id);
-
-    // One args entry per thread — each gets its own private arena
-    DownloadWorkerArgs args[num_threads];
     for (u32 i = 0; i < num_threads; i++) {
-        args[i].state      = state;
-        args[i].peers      = peers;
+        args[i].state = state;
+        args[i].peers = peers;
         args[i].peer_count = peer_count;
-        
+        memcpy(args[i].info_hash, info_hash, 20);
+        memcpy(args[i].peer_id, peer_id, 20);
+
+        // each thread gets its own private arena
         args[i].arena = malloc(sizeof(Arena));
         *args[i].arena = arena_create(MB(8));
 
-        memcpy(args[i].info_hash, info_hash, 20);
-        memcpy(args[i].peer_id,   peer_id,   20);
-        pthread_create(&threads[i], NULL, download_worker, &args[i]); // each thread has its own args and its own arena
+        if (pthread_create(&threads[i], NULL, download_worker, &args[i]) == 0) {
+            started[i] = 1;
+        } else {
+            perror("pthread_create");
+            atomic_fetch_sub(&state->active_downloads, 1);
+        }
     }
 
-
-    int all_done = 0;
-
-    while(!all_done) {
+    // Sleep on the condition variable instead of spinning. Wake up when a piece
+    // completes, a worker exits, or once a second to refresh the progress line.
+    for (;;) {
         pthread_mutex_lock(&state->lock);
 
-        usize verified = 0;
+        int done = all_verified_locked(state);
+        int active = atomic_load(&state->active_downloads);
 
-        for(usize i = 0; i < state->num_pieces; i++) {
-            if(state->pieces[i].state == PIECE_VERIFIED) {
-                verified++;
-            }
+        if (!done && active > 0) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_sec += 1;
+            pthread_cond_timedwait(&state->piece_done, &state->lock, &ts);
         }
 
-        all_done = (verified == state->num_pieces);
+        done = all_verified_locked(state);
+        active = atomic_load(&state->active_downloads);
         pthread_mutex_unlock(&state->lock);
 
-        if(!all_done) {
-            /*print_progress(state);*/
-        }
+        print_progress(state);
+
+        // all verified, or every worker ran out of peers
+        if (done || active == 0) break;
     }
 
+    atomic_store(&state->stop_flag, 1);
+    pthread_mutex_lock(&state->lock);
+    pthread_cond_broadcast(&state->piece_done);
+    pthread_mutex_unlock(&state->lock);
+
     for (u32 i = 0; i < num_threads; i++) {
-        pthread_join(threads[i], NULL);
+        if (started[i]) pthread_join(threads[i], NULL);
         arena_destroy(args[i].arena);
         free(args[i].arena);
     }
 
-    printf("\n✓ All pieces downloaded and verified!\n");
+    pthread_mutex_lock(&state->lock);
+    int ok = all_verified_locked(state);
+    pthread_mutex_unlock(&state->lock);
 
-    return 0;
+    if (ok) printf("\nAll pieces downloaded and verified!\n");
+    else    fprintf(stderr, "\nDownload incomplete: ran out of usable peers\n");
+
+    return ok ? 0 : -1;
 }
 
-
-
-// Call this from download_state_create() for multi-file torrents
+// Multi-file torrents: build the file map and open every file up front
 static int build_file_map(DownloadState *state, BcodeNode *info, const char *output_dir, Arena *arena) {
     BcodeNode *name_node = dict_get(info, "name");
     const char *root_name = (name_node && name_node->type == BCODE_STRING)
-                            ? (char*)name_node->string_val.data : "download";
+                            ? (char *)name_node->string_val.data : "download";
+    if (!safe_component(root_name, strlen(root_name))) {
+        fprintf(stderr, "Unsafe torrent name\n");
+        return -1;
+    }
 
     BcodeNode *files = dict_get(info, "files");
+    if (!files || files->type != BCODE_LIST || files->list_val.count == 0) {
+        fprintf(stderr, "Empty or invalid 'files' list\n");
+        return -1;
+    }
     usize count = files->list_val.count;
 
     state->file_map.files = arena_alloc(arena, sizeof(FileEntry) * count);
+    if (!state->file_map.files) return -1;
     state->file_map.count = count;
+    for (usize i = 0; i < count; i++) state->file_map.files[i].fd = -1;
 
     u64 global_offset = 0;
 
     for (usize i = 0; i < count; i++) {
         BcodeNode *file_entry = files->list_val.items[i];
         FileEntry *fe = &state->file_map.files[i];
-        fe->fd = -1;
 
-        // Get length
         BcodeNode *len_node = dict_get(file_entry, "length");
-        fe->length = len_node ? (u64)len_node->int_val : 0;
+        if (!len_node || len_node->type != BCODE_INT || len_node->int_val < 0) {
+            fprintf(stderr, "File %zu has an invalid length\n", i);
+            return -1;
+        }
+        fe->length = (u64)len_node->int_val;
         fe->offset = global_offset;
         global_offset += fe->length;
 
-        // Build relative path from path list segments
-        // ["MD5", "QuickSFV.EXE"] → "MD5/QuickSFV.EXE"
-        char rel_path[1024] = {0};
+        // ["MD5", "QuickSFV.EXE"] -> "MD5/QuickSFV.EXE"
+        char rel_path[1024];
+        size_t rl = 0;
+        rel_path[0] = '\0';
+
         BcodeNode *path_list = dict_get(file_entry, "path");
-        if (path_list && path_list->type == BCODE_LIST) {
-            for (usize j = 0; j < path_list->list_val.count; j++) {
-                BcodeNode *seg = path_list->list_val.items[j];
-                if (seg->type != BCODE_STRING) continue;
-                if (j > 0)
-                    strncat(rel_path, "/",
-                            sizeof(rel_path) - strlen(rel_path) - 1);
-                strncat(rel_path, (char*)seg->string_val.data,
-                        sizeof(rel_path) - strlen(rel_path) - 1);
+        if (!path_list || path_list->type != BCODE_LIST || path_list->list_val.count == 0) {
+            fprintf(stderr, "File %zu has no path\n", i);
+            return -1;
+        }
+        for (usize j = 0; j < path_list->list_val.count; j++) {
+            BcodeNode *seg = path_list->list_val.items[j];
+            if (seg->type != BCODE_STRING ||
+                !safe_component((char *)seg->string_val.data, seg->string_val.len)) {
+                fprintf(stderr, "Unsafe path component in torrent (file %zu)\n", i);
+                return -1;
             }
+            int w = snprintf(rel_path + rl, sizeof(rel_path) - rl, "%s%s",
+                             j > 0 ? "/" : "", seg->string_val.data);
+            if (w < 0 || (size_t)w >= sizeof(rel_path) - rl) {
+                fprintf(stderr, "Path too long (file %zu)\n", i);
+                return -1;
+            }
+            rl += (size_t)w;
         }
 
-        snprintf(fe->path, sizeof(fe->path), "%s/%s/%s",
-                 output_dir, root_name, rel_path);
+        if (snprintf(fe->path, sizeof(fe->path), "%s/%s/%s", output_dir, root_name, rel_path)
+                >= (int)sizeof(fe->path)) {
+            fprintf(stderr, "Output path too long (file %zu)\n", i);
+            return -1;
+        }
 
-        // Create all intermediate directories before opening the file.
-        // For "output/Name/MD5/QuickSFV.EXE" we need "output/Name/MD5/" to exist.
+        // Create parent directories
         char dir_path[1024];
-        strncpy(dir_path, fe->path, sizeof(dir_path));
+        snprintf(dir_path, sizeof(dir_path), "%s", fe->path);
         char *last_slash = strrchr(dir_path, '/');
         if (last_slash) {
             *last_slash = '\0';
-            // Walk each path component and mkdir each one
-            for (char *p = dir_path + 1; *p; p++) {
-                if (*p == '/') {
-                    *p = '\0';
-                    mkdir(dir_path, 0755);  // ignore EEXIST
-                    *p = '/';
-                }
+            if (mkdir_p(dir_path) < 0) {
+                perror("mkdir");
+                fprintf(stderr, "  path: %s\n", dir_path);
+                return -1;
             }
-            mkdir(dir_path, 0755);  // final component
         }
 
-        // Open file upfront — no race possible since this runs
-        // single-threaded before any workers are spawned
-        fe->fd = open(fe->path, O_WRONLY | O_CREAT, 0644);
+        if (access(fe->path, F_OK) == 0) state->had_existing_data = true;
+
+        // O_RDWR (not O_WRONLY): we also pread() existing data to resume.
+        // No O_TRUNC: keep anything that is already downloaded.
+        fe->fd = open(fe->path, O_RDWR | O_CREAT, 0644);
         if (fe->fd < 0) {
             perror("open file entry");
             fprintf(stderr, "  path: %s\n", fe->path);
@@ -2137,148 +1909,203 @@ static int build_file_map(DownloadState *state, BcodeNode *info, const char *out
         // Pre-allocate file size so pwrite at any offset works
         if (ftruncate(fe->fd, (off_t)fe->length) < 0) {
             perror("ftruncate file entry");
-            // Non-fatal on some filesystems, continue
         }
-
-        printf("ftruncate: fe->length = %llu\n", (unsigned long long)fe->length);
 
         printf("File[%zu]: offset=%-14llu len=%-14llu path=%s\n",
                i, (unsigned long long)fe->offset,
-                  (unsigned long long)fe->length, fe->path);
+               (unsigned long long)fe->length, fe->path);
     }
 
     state->total_size = global_offset;
     return 0;
 }
 
-DownloadState *download_state_create(u32 num_pieces, u32 piece_length, piece_hash *piece_hashes, BcodeNode *info, const char *output_dir, Arena *arena, usize total_size) {
+DownloadState *download_state_create(u32 num_pieces, u32 piece_length, piece_hash *piece_hashes,
+                                     BcodeNode *info, const char *output_dir, Arena *arena) {
+    if (num_pieces == 0 || piece_length == 0 || !piece_hashes) {
+        fprintf(stderr, "Invalid torrent geometry\n");
+        return NULL;
+    }
+
     DownloadState *state = calloc(1, sizeof(DownloadState));
-    state->pieces = calloc(num_pieces, sizeof(Piece));
+    if (!state) return NULL;
 
-    memset(state, 0, sizeof(DownloadState));
+    state->pieces = arena_alloc(arena, sizeof(Piece) * num_pieces);
+    if (!state->pieces) { free(state); return NULL; }
 
-    state->pieces      = arena_alloc(arena, sizeof(Piece) * num_pieces);
-    state->num_pieces  = num_pieces;
+    state->num_pieces = num_pieces;
     state->piece_hashes = piece_hashes;
     state->piece_length = piece_length;
+    state->output_fd = -1;       // multi-file torrents must not look like fd 0
 
-    // Step 1: determine if multi-file
-    state->files_list   = dict_get(info, "files");
-    state->is_multi_file = (state->files_list &&
-        state->files_list->type == BCODE_LIST);
+    if (mkdir_p(output_dir) < 0) {
+        perror("mkdir output dir");
+        free(state);
+        return NULL;
+    }
 
-    // Step 2: build output_path
+    // Step 1: single or multi file?
+    state->files_list = dict_get(info, "files");
+    state->is_multi_file = (state->files_list && state->files_list->type == BCODE_LIST);
 
     BcodeNode *name = dict_get(info, "name");
-
     const char *torrent_name = (name && name->type == BCODE_STRING)
-        ? (char*)name->string_val.data
-        : "output.bin";
+        ? (char *)name->string_val.data : "output.bin";
+    if (!safe_component(torrent_name, strlen(torrent_name))) {
+        fprintf(stderr, "Unsafe torrent name\n");
+        free(state);
+        return NULL;
+    }
 
-
-
+    // Step 2: open output file(s)
     if (state->is_multi_file) {
-        snprintf(state->output_path, sizeof(state->output_path),
-                 "%s/%s", output_dir, torrent_name);
-        mkdir(state->output_path, 0755);
-
-        if (build_file_map(state, info, output_dir, arena) < 0)
+        if (snprintf(state->output_path, sizeof(state->output_path), "%s/%s",
+                     output_dir, torrent_name) >= (int)sizeof(state->output_path)) {
+            free(state);
             return NULL;
-        // total_size now set by build_file_map
-
+        }
+        if (build_file_map(state, info, output_dir, arena) < 0) {
+            free(state);
+            return NULL;
+        }
+        // total_size was set by build_file_map
     } else {
-        snprintf(state->output_path, sizeof(state->output_path),
-                 "%s/%s", output_dir, torrent_name);
-        state->output_fd = open(state->output_path,
-                                O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (state->output_fd < 0) { perror("open"); return NULL; }
+        if (snprintf(state->output_path, sizeof(state->output_path), "%s/%s",
+                     output_dir, torrent_name) >= (int)sizeof(state->output_path)) {
+            free(state);
+            return NULL;
+        }
 
         BcodeNode *len_node = dict_get(info, "length");
-        state->total_size = len_node ? (u64)len_node->int_val
-            : (u64)num_pieces * piece_length;
+        if (!len_node || len_node->type != BCODE_INT || len_node->int_val <= 0) {
+            fprintf(stderr, "Single-file torrent has no valid length\n");
+            free(state);
+            return NULL;
+        }
+        state->total_size = (u64)len_node->int_val;
+
+        if (access(state->output_path, F_OK) == 0) state->had_existing_data = true;
+
+        // O_RDWR, no O_TRUNC: lets a restart pick up where it left off
+        state->output_fd = open(state->output_path, O_RDWR | O_CREAT, 0644);
+        if (state->output_fd < 0) {
+            perror("open");
+            free(state);
+            return NULL;
+        }
         if (ftruncate(state->output_fd, (off_t)state->total_size) < 0) {
-            perror("ftruncate"); return NULL;
+            perror("ftruncate");
+            close(state->output_fd);
+            free(state);
+            return NULL;
         }
     }
 
-    // Initialize piece array — must happen after total_size is known
-    for (usize i = 0; i < num_pieces; i++) {
-        state->pieces[i].index = i;
-        state->pieces[i].state = PIECE_MISSING;
-        state->pieces[i].size  = piece_length;
+    // The piece count and piece length must actually describe total_size
+    u64 pl = piece_length;
+    if (state->total_size > (u64)num_pieces * pl ||
+        state->total_size <= (u64)(num_pieces - 1) * pl) {
+        fprintf(stderr, "Torrent size (%llu) doesn't match %u pieces of %u bytes\n",
+                (unsigned long long)state->total_size, num_pieces, piece_length);
+        free(state);
+        return NULL;
     }
 
-    // Fix last piece — always smaller unless total is a perfect multiple
-    if (state->total_size > 0 && num_pieces > 0) {
-        u64 last = state->total_size - (u64)(num_pieces - 1) * piece_length;
-        state->pieces[num_pieces - 1].size = (usize)last;
-        printf("Last piece size: %llu bytes (piece_length=%u)\n",
-               (unsigned long long)last, piece_length);
+    // Piece array (needs total_size)
+    for (usize i = 0; i < num_pieces; i++) {
+        state->pieces[i].index = (u32)i;
+        state->pieces[i].state = PIECE_MISSING;
+        state->pieces[i].size = piece_length;
     }
+
+    // The last piece is usually smaller
+    u64 last = state->total_size - (u64)(num_pieces - 1) * pl;
+    state->pieces[num_pieces - 1].size = (usize)last;
+    printf("Last piece size: %llu bytes (piece_length=%u)\n", (unsigned long long)last, piece_length);
 
     pthread_mutex_init(&state->lock, NULL);
     pthread_cond_init(&state->piece_done, NULL);
-    printf("MUTEX: %p\n", &state->lock);
+    atomic_init(&state->stop_flag, 0);
+    atomic_init(&state->active_downloads, 0);
+    atomic_init(&state->next_peer, 0);
+
+    // Resume: if there was already data on disk, hash it and skip pieces that are good
+    if (state->had_existing_data) {
+        u8 *buf = malloc(piece_length);
+        usize have = 0;
+        for (usize i = 0; buf && i < num_pieces; i++) {
+            u8 h[20];
+            if (piece_io(state, (u32)i, buf, state->pieces[i].size, 0) != 0) continue;
+            sha1_digest(buf, state->pieces[i].size, h);
+            if (memcmp(h, piece_hashes[i].data, 20) == 0) {
+                state->pieces[i].state = PIECE_VERIFIED;
+                have++;
+            }
+        }
+        free(buf);
+        printf("Resume check: %zu/%u pieces already on disk\n", have, num_pieces);
+    }
 
     return state;
 }
 
-
 void file_map_close(FileMap *fm) {
     for (usize i = 0; i < fm->count; i++) {
         if (fm->files[i].fd >= 0) {
-            // fsync before close — ensures data hits disk,
-            // not just the page cache
-            fsync(fm->files[i].fd);
+            fsync(fm->files[i].fd);   // make sure data hits disk, not just the page cache
             close(fm->files[i].fd);
             fm->files[i].fd = -1;
         }
     }
 }
 
-
-// Main tracker communication function
-int communicate_with_tracker(const char *tracker_url, const u8 info_hash[20], Arena *arena, TorrentFile *torrent_file, BcodeNode *info_dict) {
-    if (init_networking() < 0) {
-        return -1;
-    }
-
+// Main tracker communication function.
+// Returns 0 only if the whole torrent was downloaded and verified.
+int communicate_with_tracker(const char *tracker_url, const u8 info_hash[20], Arena *arena,
+                             TorrentFile *torrent_file, BcodeNode *info_dict,
+                             const char *output_dir) {
     TrackerURL url;
     if (parse_tracker_url(tracker_url, &url) < 0) {
-        cleanup_networking();
         return -1;
     }
 
     printf("Connecting to tracker: %s:%d\n", url.host, url.port);
 
-    // TODO: use getaddrinfo instead of this
-    // Resolve hostname: get the ip address of the host name
-    struct hostent *he = gethostbyname(url.host);
-    if (!he) {
-        fprintf(stderr, "Failed to resolve hostname\n");
-        cleanup_networking();
+    // Resolve hostname (getaddrinfo is thread-safe and not deprecated)
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+
+    char portstr[8];
+    snprintf(portstr, sizeof(portstr), "%d", url.port);
+
+    struct addrinfo *res = NULL;
+    int gai = getaddrinfo(url.host, portstr, &hints, &res);
+    if (gai != 0 || !res) {
+        fprintf(stderr, "Failed to resolve hostname: %s\n", gai_strerror(gai));
         return -1;
     }
 
-    // Create UDP socket
+    struct sockaddr_in tracker_addr;
+    memset(&tracker_addr, 0, sizeof(tracker_addr));
+    memcpy(&tracker_addr, res->ai_addr, sizeof(tracker_addr));
+    freeaddrinfo(res);
+
     socket_t sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (sock == INVALID_SOCKET_VALUE) {
         perror("socket failed");
-        cleanup_networking();
         return -1;
     }
 
-    // Set up tracker address
-    struct sockaddr_in tracker_addr = {0};
-    tracker_addr.sin_family = AF_INET;
-    tracker_addr.sin_port = htons(url.port);
-    memcpy(&tracker_addr.sin_addr, he->h_addr_list[0], he->h_length);
+    // One peer ID for this whole session: tracker and peers see the same one
+    u8 peer_id[20];
+    generate_peer_id(peer_id);
 
     // Step 1: Connect
     u64 connection_id;
     if (tracker_connect(sock, &tracker_addr, &connection_id) < 0) {
         close_socket(sock);
-        cleanup_networking();
         return -1;
     }
 
@@ -2286,120 +2113,112 @@ int communicate_with_tracker(const char *tracker_url, const u8 info_hash[20], Ar
     Peer *peers = NULL;
     size_t peer_count = 0;
 
-    if (tracker_announce(sock, &tracker_addr, connection_id, info_hash, &peers, &peer_count, arena) < 0) {
+    if (tracker_announce(sock, &tracker_addr, connection_id, info_hash, peer_id,
+                         (u64)torrent_file->length, &peers, &peer_count, arena) < 0) {
         close_socket(sock);
-        cleanup_networking();
         return -1;
     }
 
+    close_socket(sock);     // done with the tracker
 
-    if(peers && peer_count > 0) {
-        print_peers(peers, peer_count);
-
-        char *output_dir = "/tmp";
-        DownloadState *dl_state = download_state_create(
-            torrent_file->num_pieces,
-            torrent_file->piece_length, 
-            torrent_file->pieceHashes, 
-            info_dict, 
-            output_dir, 
-            arena,
-            torrent_file->length 
-        );
-
-        printf("dl_state = %p\n", (void*)dl_state);  // add this
-        printf("output_path = %s\n", dl_state ? dl_state->output_path : "NULL");
-
-        if (!dl_state) {
-            fprintf(stderr, "Failed to create download state\n");
-            close_socket(sock);
-            cleanup_networking();
-            return -1;
-        }
-
-        download_all_pieces(dl_state, peers, peer_count, info_hash, arena);
-
-        // Flush and close all file descriptors
-        if (dl_state->is_multi_file) {
-            file_map_close(&dl_state->file_map);
-        } else {
-            if (dl_state->output_fd >= 0) {
-                fsync(dl_state->output_fd);
-                close(dl_state->output_fd);
-                dl_state->output_fd = -1;
-            }
-        }
+    if (!peers || peer_count == 0) {
+        fprintf(stderr, "Tracker returned no peers\n");
+        return -1;
     }
 
+    print_peers(peers, peer_count);
 
-    close_socket(sock);
-    cleanup_networking();
-    return 0;
+    DownloadState *dl_state = download_state_create(
+        torrent_file->num_pieces,
+        (u32)torrent_file->piece_length,
+        torrent_file->pieceHashes,
+        info_dict,
+        output_dir,
+        arena
+    );
+
+    if (!dl_state) {
+        fprintf(stderr, "Failed to create download state\n");
+        return -1;
+    }
+
+    printf("output_path = %s\n", dl_state->output_path);
+
+    int rc = download_all_pieces(dl_state, peers, peer_count, info_hash, peer_id);
+
+    // Flush and close all file descriptors
+    if (dl_state->is_multi_file) {
+        file_map_close(&dl_state->file_map);
+    } else if (dl_state->output_fd >= 0) {
+        fsync(dl_state->output_fd);
+        close(dl_state->output_fd);
+        dl_state->output_fd = -1;
+    }
+
+    pthread_mutex_destroy(&dl_state->lock);
+    pthread_cond_destroy(&dl_state->piece_done);
+    free(dl_state);
+
+    return rc;
 }
-
-
-
 
 void get_filenames(BcodeNode *info_dict) {
     BcodeNode *files = dict_get(info_dict, "files");
     if (files && files->type == BCODE_LIST) {
-        for(size_t i = 0; i < files->list_val.count; i++) {
+        for (size_t i = 0; i < files->list_val.count; i++) {
             BcodeNode *file_path = dict_get(files->list_val.items[i], "path");
             if (file_path && file_path->type == BCODE_LIST) {
-                for(size_t i = 0; i < file_path->list_val.count; i++) {
-                    BcodeNode *real_path = file_path->list_val.items[i];
+                for (size_t j = 0; j < file_path->list_val.count; j++) {
+                    BcodeNode *real_path = file_path->list_val.items[j];
                     if (real_path && real_path->type == BCODE_STRING) {
                         printf("%s: ", real_path->string_val.data);
                     }
                 }
             }
 
-
             BcodeNode *file_length = dict_get(files->list_val.items[i], "length");
-            if (file_length  && file_length->type == BCODE_INT) {
-                printf("%zu\n", file_length->int_val);
+            if (file_length && file_length->type == BCODE_INT) {
+                printf("%lld\n", (long long)file_length->int_val);
             }
-
         }
-
     }
-
 }
 
-
-
+static int is_udp_url(const BcodeNode *n) {
+    return n && n->type == BCODE_STRING && strncmp((char *)n->string_val.data, "udp://", 6) == 0;
+}
 
 int main(int argc, char **argv) {
-    if(argc < 2) {
-        fprintf(stderr, "Usage: %s <filename>\n", argv[0]);
+    if (argc < 2) {
+        fprintf(stderr, "Usage: %s <file.torrent> [output_dir]\n", argv[0]);
         return 1;
     }
 
+    const char *output_dir = argc >= 3 ? argv[2] : "/tmp";
 
-    // << is the bitwise left shift operator. 
-    // it means : 1 × 2^20  = 1 << 20 = 1,048,576 
-    // That’s 1 megabyte (1 MB) in bytes. 
-    // adding ULL makes it explicitly 64-bit and avoids overflow if you later change it to something 
-    Arena arena = arena_create(MB(40)); 
+    // A peer that hangs up must not kill the process with SIGPIPE
+    signal(SIGPIPE, SIG_IGN);
+
+    Arena arena = arena_create(MB(40));
 
     Buffer torrent = read_entire_file(argv[1], &arena);
-    if (!torrent.data) {
+    if (!torrent.data || torrent.len == 0) {
         fprintf(stderr, "Failed to load torrent\n");
         return 1;
     }
 
-    // bencoded files start with 'd'
+    // bencoded torrent files start with 'd'
     if (torrent.data[0] != 'd') {
         fprintf(stderr, "Invalid torrent file\n");
         return 1;
     }
 
-    // Parse the torrent
     Parser parser = {
         .data = torrent.data,
         .pos = 0,
         .len = torrent.len,
-        .arena = &arena
+        .arena = &arena,
+        .depth = 0
     };
 
     BcodeNode *root = parse_value(&parser);
@@ -2408,38 +2227,47 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-
     TorrentFile torrentFile = buildTorrentFile(&torrent, root, &arena);
-    /*printf("%s\n", torrentFile.name);*/
-    /*print_single_hash(torrentFile.info_hash);*/
-
-    // Uncomment to see full structure
-    // print_bcode(root, 0);
-    /*split_pieces(root, &arena);*/
-
-
 
     BcodeNode *info_dict = dict_get(root, "info");
-    if (info_dict && info_dict->type == BCODE_DICT) {
-        // get file name
-        BcodeNode *file_name = dict_get(info_dict, "name");
-        if (file_name && file_name->type == BCODE_STRING) {
-            printf("File Name by: %s\n\n", file_name->string_val.data);
-        }
-        /*get_filenames(info_dict);*/
+    if (!info_dict || info_dict->type != BCODE_DICT || !torrentFile.pieceHashes ||
+        torrentFile.piece_length == 0 || torrentFile.length == 0) {
+        fprintf(stderr, "Torrent is missing required info fields\n");
+        return 1;
     }
 
+    BcodeNode *file_name = dict_get(info_dict, "name");
+    if (file_name && file_name->type == BCODE_STRING) {
+        printf("File Name: %s\n\n", file_name->string_val.data);
+    }
 
+    // Try the main tracker, then every UDP tracker in announce-list, until one
+    // delivers the complete torrent. Progress carries over between attempts
+    // because each attempt re-checks what is already on disk.
+    int ok = -1;
 
-    // Get tracker URL
     BcodeNode *announce = dict_get(root, "announce");
-    if (announce && announce->type == BCODE_STRING) {
+    if (is_udp_url(announce)) {
         printf("Tracker: %s\n\n", announce->string_val.data);
-
-        // Communicate with tracker
-        communicate_with_tracker((char*)announce->string_val.data, torrentFile.info_hash, &arena, &torrentFile, info_dict);
+        ok = communicate_with_tracker((char *)announce->string_val.data, torrentFile.info_hash,
+                                      &arena, &torrentFile, info_dict, output_dir);
     }
+
+    BcodeNode *al = torrentFile.announce_list;
+    for (size_t i = 0; ok != 0 && al && i < al->list_val.count; i++) {
+        BcodeNode *tier = al->list_val.items[i];
+        if (tier->type != BCODE_LIST) continue;
+        for (size_t j = 0; ok != 0 && j < tier->list_val.count; j++) {
+            BcodeNode *t = tier->list_val.items[j];
+            if (!is_udp_url(t)) continue;
+            printf("Tracker (announce-list): %s\n\n", t->string_val.data);
+            ok = communicate_with_tracker((char *)t->string_val.data, torrentFile.info_hash,
+                                          &arena, &torrentFile, info_dict, output_dir);
+        }
+    }
+
+    if (ok != 0) fprintf(stderr, "Download did not complete (no usable UDP tracker/peers)\n");
 
     arena_destroy(&arena);
-    return 0;
+    return ok == 0 ? 0 : 1;
 }
